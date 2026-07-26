@@ -33,6 +33,7 @@ export class User extends Model {
         videoFitMode?: string;
         lastSelectedCategory?: Record<string, string>;
         lastSelectedCategoryTitle?: Record<string, string>;
+        groups?: string[];
     };
 
     @Column(DataType.STRING)

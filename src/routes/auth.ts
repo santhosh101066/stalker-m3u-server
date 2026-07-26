@@ -592,4 +592,12 @@ export const authRoutes: ServerRoute[] = [
       }
     },
   },
+  {
+    method: "GET",
+    path: "/api/auth/health",
+    handler: async (request, h) => {
+      return { status: "ok" };
+    },
+  },
 ];
+

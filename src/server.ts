@@ -25,6 +25,13 @@ import { migrateToProfiles, loadActiveProfileFromDB } from "./config/server";
 import { logger } from "./utils/logger";
 import { authCheck } from "./utils/jwt";
 
+// Resolve upload directory — must match the logic in routes/config.ts and routes/user.ts
+// so that the catch-all handler can serve uploads from the Docker persistent volume.
+const dataDir = process.env.DATABASE_PATH
+  ? path.dirname(process.env.DATABASE_PATH)
+  : path.join(process.cwd(), "data");
+const uploadDir = path.join(dataDir, "uploads");
+
 const init = async () => {
   await initDB();
 
@@ -110,6 +117,14 @@ const init = async () => {
     path: "/{param*}",
     handler: (request, h) => {
       const param = request.params.param || "";
+
+      // Serve uploads from the persistent data volume so that images/screenshots
+      // uploaded via the app are accessible in Docker (where public/ != data/uploads/).
+      if (param.startsWith("uploads/")) {
+        const uploadFile = param.slice("uploads/".length);
+        return h.file(path.join(uploadDir, uploadFile));
+      }
+
       const filePath = path.join(
         process.cwd(),
         "public",
@@ -117,7 +132,6 @@ const init = async () => {
       );
 
       if (
-        !param.startsWith("uploads/") &&
         !filePath.endsWith(".js") &&
         !filePath.endsWith(".css") &&
         !filePath.endsWith(".png") &&

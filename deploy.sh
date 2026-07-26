@@ -83,9 +83,13 @@ function deploy_remote() {
   
   # Ensure remote directories exist and database is copied
   echo "📂 Creating remote volume directory and copying database..."
-  ssh "$REMOTE_HOST" "mkdir -p ~/stalker-data/$IMAGE_NAME"
+  ssh "$REMOTE_HOST" "sudo mkdir -p ~/stalker-data/$IMAGE_NAME/uploads && sudo chmod -R 777 ~/stalker-data/$IMAGE_NAME || true"
   scp ./database.sqlite "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/database.sqlite"
-  ssh "$REMOTE_HOST" "chmod 777 ~/stalker-data/$IMAGE_NAME ~/stalker-data/$IMAGE_NAME/database.sqlite"
+  if [ -d ./uploads ]; then
+    echo "📤 Syncing local uploads to remote..."
+    scp -r ./uploads/. "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/uploads/"
+  fi
+  ssh "$REMOTE_HOST" "sudo chmod -R 777 ~/stalker-data/$IMAGE_NAME"
 
   ssh "$REMOTE_HOST" << EOF
     cd "$REMOTE_DIR" || exit

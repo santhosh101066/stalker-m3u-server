@@ -14,6 +14,8 @@ import { stalkerApi } from "@/utils/stalker";
 import { Readable } from "stream";
 import crypto from "crypto";
 import { getEpgCache } from "@/utils/epg";
+import { User } from "@/models/User";
+import { authCheck } from "@/utils/jwt";
 
 const CACHE_DURATION_MS = 4 * 60 * 60 * 1000; // Exact 4 Hours Configuration Window
 
@@ -56,6 +58,21 @@ const getActiveProfileId = async () => {
   return activeProfile?.id;
 };
 
+const getAllowedGroupsForUser = async (request: any): Promise<string[] | null> => {
+  try {
+    const userPayload = authCheck(request);
+    if (userPayload && userPayload.userId) {
+      const user = await User.findByPk(userPayload.userId);
+      if (user && user.preferences && Array.isArray(user.preferences.groups)) {
+        return user.preferences.groups;
+      }
+    }
+  } catch (error) {
+    console.error("Error in getAllowedGroupsForUser:", error);
+  }
+  return null;
+};
+
 // Generates dynamic deterministic keys for parameters
 const generateCacheKey = (type: string, queryParams: any): string => {
   const sortedString = JSON.stringify(
@@ -86,20 +103,22 @@ export const stalkerV2: ServerRoute[] = [
       try {
         const { slug } = request.params;
         const targetUrl = `http://${initialConfig.hostname}:${initialConfig.port}/${slug}`;
-        const response = await fetch(targetUrl);
+        const response = await axios.get(targetUrl, {
+          responseType: "stream",
+          validateStatus: null,
+        });
 
-        if (!response.ok || !response.body) {
+        if (response.status !== 200 || !response.data) {
           return h
             .response({ success: false, message: "Image not found" })
             .code(404);
         }
 
         const contentType =
-          response.headers.get("content-type") || "image/jpeg";
-        const nodeStream = Readable.fromWeb(response.body as any);
+          response.headers["content-type"] || "image/jpeg";
 
         return h
-          .response(nodeStream)
+          .response(response.data)
           .type(contentType)
           .header("cache-control", "max-age=3600");
       } catch (err) {
@@ -147,10 +166,11 @@ export const stalkerV2: ServerRoute[] = [
           return groups;
         }
 
+        const allowedGroups = await getAllowedGroupsForUser(request) ?? initialConfig.groups;
         const filteredGroups = groups.filter(
           (group) =>
-            initialConfig.groups.length === 0 ||
-            initialConfig.groups.includes(group.title),
+            allowedGroups.length === 0 ||
+            allowedGroups.includes(group.title),
         );
         return filteredGroups;
       } catch (err) {
@@ -178,14 +198,15 @@ export const stalkerV2: ServerRoute[] = [
         if (genres.length === 0) {
           return mappedChannels ?? [];
         }
+        const allowedGroups = await getAllowedGroupsForUser(request) ?? initialConfig.groups;
         return (mappedChannels ?? []).filter((channel) => {
           const genre = genres.find(
             (r) => r.id === String(channel.tv_genre_id),
           );
           return (
             genre &&
-            (initialConfig.groups.length === 0 ||
-              initialConfig.groups.includes(genre.title))
+            (allowedGroups.length === 0 ||
+              allowedGroups.includes(genre.title))
           );
         });
       } catch (err) {
@@ -211,13 +232,14 @@ export const stalkerV2: ServerRoute[] = [
         if (genres.length === 0) {
           return mapped.sort((a, b) => a.name.localeCompare(b.name));
         }
+        const allowedGroups = await getAllowedGroupsForUser(request) ?? initialConfig.groups;
         return mapped
           .filter((channel) => {
             const genre = genres.find((r) => r.id === channel.tv_genre_id);
             return (
               genre &&
-              (initialConfig.groups.length === 0 ||
-                initialConfig.groups.includes(genre.title))
+              (allowedGroups.length === 0 ||
+                allowedGroups.includes(genre.title))
             );
           })
           .sort((a, b) => a.name.localeCompare(b.name));
