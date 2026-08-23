@@ -13,6 +13,7 @@ import { IProvider } from "@/interfaces/Provider";
 import axios from "axios";
 import { initialConfig } from "@/config/server";
 import NodeCache from "node-cache";
+import { writeFile, writeFileSync } from "fs";
 
 function parseDurationToMinutes(durationStr: string | undefined): number {
   if (!durationStr) return 0;
@@ -187,7 +188,7 @@ export class XtreamClient implements IProvider {
       console.warn("XtreamClient.getChannels expected an array, but got:", typeof data, data);
       return { js: { total_items: 0, max_page_items: 0, data: [] } };
     }
-
+    
     const channels: Channel[] = data.map((item: any) => ({
       id: item.stream_id,
       name: item.name,

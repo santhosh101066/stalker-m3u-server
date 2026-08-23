@@ -151,6 +151,25 @@ export async function mergeDatabases(targetPath: string, sourcePath: string): Pr
       });
     });
 
+    // Ensure single active profile in config_profiles to avoid conflicts
+    if (commonTables.includes("config_profiles")) {
+      await new Promise<void>((resolve, reject) => {
+        targetDb.all(`SELECT id FROM config_profiles WHERE is_active = 1 ORDER BY id DESC;`, (err, rows: any[]) => {
+          if (err || !rows || rows.length <= 1) return resolve();
+          const activeId = rows[0].id;
+          targetDb.run(`UPDATE config_profiles SET is_active = 0 WHERE id != ?;`, [activeId], (updateErr) => {
+            if (updateErr) {
+              console.error("❌ Failed to normalize active profile flags:", updateErr);
+              reject(updateErr);
+            } else {
+              console.log(`✅ Normalized active profile: profile #${activeId} is active, others deactivated.`);
+              resolve();
+            }
+          });
+        });
+      });
+    }
+
     console.log("✨ Merge complete!");
   } finally {
     await new Promise<void>((resolve) => {

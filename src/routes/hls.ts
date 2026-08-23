@@ -7,6 +7,8 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 
+import { appConfig } from "@/config/server";
+
 const execAsync = promisify(exec);
 
 // Cache ffprobe metadata for 6 hours
@@ -75,7 +77,8 @@ async function probeMetadata(url: string): Promise<MediaMetadata> {
   if (cached) return cached;
 
   logger.info(`[HLS] Probing: ${url}`);
-  const cmd = `ffprobe -user_agent "VLC/3.0.16 LibVLC/3.0.16" -probesize 5000000 -analyzeduration 2000000 -v quiet -print_format json -show_format -show_streams "${url}"`;
+  const proxyFlag = appConfig.proxy.httpProxy ? `-http_proxy "${appConfig.proxy.httpProxy}" ` : "";
+  const cmd = `ffprobe ${proxyFlag}-user_agent "VLC/3.0.16 LibVLC/3.0.16" -probesize 5000000 -analyzeduration 2000000 -v quiet -print_format json -show_format -show_streams "${url}"`;
   const { stdout } = await execAsync(cmd, { timeout: 15_000 });
   const data = JSON.parse(stdout);
 
@@ -576,6 +579,7 @@ export const hlsRoutes: ServerRoute[] = [
         assertHttpUrl(raw);
         const idx = parseInt(track, 10);
         const args = [
+          ...(appConfig.proxy.httpProxy ? ["-http_proxy", appConfig.proxy.httpProxy] : []),
           "-user_agent", "VLC/3.0.16 LibVLC/3.0.16",
           "-i", raw,
           "-map", `0:${idx}`,

@@ -116,7 +116,7 @@ if [ "$UPLOADS_SYNCED" = "false" ]; then
         -e ssh \
         "$CF_SYNC_HOST:/tmp/remote_uploads/" \
         ./uploads/ 2>/dev/null && UPLOADS_SYNCED=true || true
-      ssh "$CF_SYNC_HOST" "rm -rf /tmp/remote_uploads"
+      ssh "$CF_SYNC_HOST" "${USE_SUDO} rm -rf /tmp/remote_uploads"
     fi
   fi
 fi

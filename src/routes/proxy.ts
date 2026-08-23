@@ -149,10 +149,9 @@ export const proxy: ServerRoute[] = [
           return await handleProxyStream(request, h, playlistUrl, referer);
         }
 
-        const headers: Record<string, string> = {};
-        if (initialConfig.providerType === "xtream") {
-          headers["User-Agent"] = "VLC/3.0.16 LibVLC/3.0.16";
-        }
+        const headers: Record<string, string> = {
+          "User-Agent": "VLC/3.0.16 LibVLC/3.0.16",
+        };
         if (referer) headers["Referer"] = referer;
 
         try {

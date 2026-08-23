@@ -26,6 +26,9 @@ export interface Config extends BaseConfig {
   proxy: boolean;
   playCensored: boolean;
   providerType?: 'stalker' | 'xtream';
+  authType?: 'credentials' | 'mac';
+  signature?: string;
+  serialNumberCut?: string;
   username?: string;
   password?: string;
 }
@@ -44,6 +47,7 @@ export interface AppConfig {
   };
   proxy: {
     secretKey: string;
+    httpProxy?: string;
   };
 }
 export type StreamTester = "http";

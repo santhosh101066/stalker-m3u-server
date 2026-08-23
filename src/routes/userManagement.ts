@@ -36,7 +36,7 @@ export const userManagementRoutes: ServerRoute[] = [
 
       try {
         const payload = request.payload as any;
-        const { email, name, role, isActive, password } = payload;
+        const { email, name, role, isActive, password, allowAdult } = payload;
 
         if (!email || !name) {
           return h.response({ error: "Email and Name are required" }).code(400);
@@ -65,7 +65,8 @@ export const userManagementRoutes: ServerRoute[] = [
           preferences: {
             preferredContentType: "movie",
             favorites: [],
-            recentChannels: []
+            recentChannels: [],
+            allowAdult: allowAdult !== undefined ? !!allowAdult : false,
           },
           ...passwordFields
         });
@@ -93,7 +94,7 @@ export const userManagementRoutes: ServerRoute[] = [
       try {
         const id = request.params.id;
         const payload = request.payload as any;
-        const { name, role, isActive, password } = payload;
+        const { name, role, isActive, password, allowAdult } = payload;
 
         const user = await User.findByPk(id);
         if (!user) {
@@ -117,6 +118,14 @@ export const userManagementRoutes: ServerRoute[] = [
         if (name !== undefined) user.name = name.trim();
         if (role !== undefined) user.role = role;
         if (isActive !== undefined) user.isActive = !!isActive;
+
+        if (allowAdult !== undefined) {
+          user.preferences = {
+            ...user.preferences,
+            allowAdult: !!allowAdult,
+          };
+          user.changed("preferences", true);
+        }
 
         if (password) {
           if (password.trim().length < 6) {

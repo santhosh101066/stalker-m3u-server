@@ -68,11 +68,17 @@ export const userRoutes: ServerRoute[] = [
 
         // Merge incoming preferences with current preferences
         const currentPrefs = user.preferences || {};
-        user.preferences = {
+        
+        // Prevent generic user preference syncs (favorites/fitMode/etc) from overriding admin-controlled allowAdult
+        const updatedPrefs = {
           ...currentPrefs,
-          ...payload
+          ...payload,
         };
+        if (currentPrefs.allowAdult !== undefined) {
+          updatedPrefs.allowAdult = currentPrefs.allowAdult;
+        }
 
+        user.preferences = updatedPrefs;
         // Sequelize requires us to set changed flag for JSON columns
         user.changed("preferences", true);
         await user.save();

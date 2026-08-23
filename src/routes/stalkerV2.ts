@@ -2,6 +2,7 @@ import { ServerRoute } from "@hapi/hapi";
 import { initialConfig } from "@/config/server";
 import { serverManager } from "@/serverManager";
 import axios from "axios";
+import { httpClient } from "@/utils/httpClient";
 import {
   readGenres,
   writeGenres,
@@ -16,6 +17,8 @@ import crypto from "crypto";
 import { getEpgCache } from "@/utils/epg";
 import { User } from "@/models/User";
 import { authCheck } from "@/utils/jwt";
+import { getProxiedUrl } from "@/routes/proxy";
+import { writeFileSync } from "fs";
 
 const CACHE_DURATION_MS = 4 * 60 * 60 * 1000; // Exact 4 Hours Configuration Window
 
@@ -58,6 +61,19 @@ const getActiveProfileId = async () => {
   return activeProfile?.id;
 };
 
+const isAdultGroup = (group: any): boolean => {
+  if (!group) return false;
+  if (group.censored == 1 || String(group.censored) === "1") return true;
+  const title = (group.title || group.name || "").toString().toLowerCase();
+  return (
+    title.includes("adult") ||
+    title.includes("18+") ||
+    title.includes("xxx") ||
+    title.includes("porn") ||
+    title.includes("erotic")
+  );
+};
+
 const getAllowedGroupsForUser = async (request: any): Promise<string[] | null> => {
   try {
     const userPayload = authCheck(request);
@@ -71,6 +87,37 @@ const getAllowedGroupsForUser = async (request: any): Promise<string[] | null> =
     console.error("Error in getAllowedGroupsForUser:", error);
   }
   return null;
+};
+
+const getUserAdultAccess = async (request: any): Promise<boolean> => {
+  try {
+    const userPayload = authCheck(request);
+    if (userPayload && userPayload.userId) {
+      const user = await User.findByPk(userPayload.userId);
+      if (user) {
+        // Query database on every API hit: allowAdult must be explicitly true to grant access
+        if (user.preferences?.allowAdult === true) {
+          return true;
+        }
+        return false;
+      }
+    }
+  } catch (error) {
+    console.error("Error in getUserAdultAccess:", error);
+  }
+
+  // Fallback to active profile config or initialConfig
+  try {
+    const activeProfile = await ConfigProfile.findOne({
+      where: { isActive: true },
+    });
+    if (activeProfile?.config?.playCensored !== undefined) {
+      return !!activeProfile.config.playCensored;
+    }
+  } catch (e) {
+    console.error("Error checking active profile playCensored:", e);
+  }
+  return initialConfig.playCensored;
 };
 
 // Generates dynamic deterministic keys for parameters
@@ -87,10 +134,15 @@ const mapChannel = (channel: any) => {
   if (initialConfig.providerType === "stalker") {
     cmdUrl = `/live.m3u8?cmd=${encodeURIComponent(channel.cmd)}&id=${channel.id}&proxy=1`;
   }
+  const rawImage = channel.logo || "";
+  let formattedImage = rawImage;
+  if (formattedImage && !formattedImage.startsWith("http") && !formattedImage.startsWith("/")) {
+    formattedImage = `/${formattedImage}`;
+  }
   return {
     ...channel,
     cmd: cmdUrl,
-    screenshot_uri: channel.logo || channel.screenshot_uri || "",
+    screenshot_uri: formattedImage,
     isPortal: initialConfig.providerType === "stalker",
   };
 };
@@ -102,13 +154,47 @@ export const stalkerV2: ServerRoute[] = [
     handler: async (request, h) => {
       try {
         const { slug } = request.params;
-        const targetUrl = `http://${initialConfig.hostname}:${initialConfig.port}/${slug}`;
-        const response = await axios.get(targetUrl, {
-          responseType: "stream",
-          validateStatus: null,
-        });
+        if (!slug) {
+          return h.response({ success: false, message: "Missing image path" }).code(400);
+        }
 
-        if (response.status !== 200 || !response.data) {
+        const candidateUrls: string[] = [];
+
+        // 1. Direct resolveStalkerUrl attempt
+        candidateUrls.push(resolveStalkerUrl(stalkerApi, slug));
+
+        // 2. Common portal image subpaths for relative image IDs (e.g., "1018.png" -> "/stalker_portal/misc/logos/320/1018.png" or "/stalker_portal/misc/logos/1018.png")
+        if (!slug.startsWith("http://") && !slug.startsWith("https://")) {
+          const rawSlug = slug.startsWith("/") ? slug : `/${slug}`;
+          const baseHost = `http://${initialConfig.hostname}:${initialConfig.port}`;
+          const contextPath = initialConfig.contextPath ? `/${initialConfig.contextPath.replace(/^\/+|\/+$/g, '')}` : "";
+          
+          if (contextPath) {
+            candidateUrls.push(`${baseHost}${contextPath}/misc/logos/320${rawSlug}`);
+            candidateUrls.push(`${baseHost}${contextPath}/misc/logos${rawSlug}`);
+            candidateUrls.push(`${baseHost}${contextPath}${rawSlug}`);
+          }
+          candidateUrls.push(`${baseHost}/misc/logos/320${rawSlug}`);
+          candidateUrls.push(`${baseHost}${rawSlug}`);
+        }
+
+        let response: any = null;
+        for (const targetUrl of Array.from(new Set(candidateUrls))) {
+          try {
+            const res = await httpClient.get(targetUrl, {
+              responseType: "stream",
+              validateStatus: (status) => status === 200,
+            });
+            if (res && res.data) {
+              response = res;
+              break;
+            }
+          } catch (e) {
+            // try next candidate URL
+          }
+        }
+
+        if (!response || !response.data) {
           return h
             .response({ success: false, message: "Image not found" })
             .code(404);
@@ -120,9 +206,9 @@ export const stalkerV2: ServerRoute[] = [
         return h
           .response(response.data)
           .type(contentType)
-          .header("cache-control", "max-age=3600");
-      } catch (err) {
-        console.error("Piping error:", err);
+          .header("cache-control", "max-age=86400");
+      } catch (err: any) {
+        console.error("Image proxy fetch error:", err?.message || err);
         return h
           .response({ success: false, error: "An unexpected error occurred." })
           .code(500);
@@ -136,15 +222,20 @@ export const stalkerV2: ServerRoute[] = [
       try {
         const profileId = await getActiveProfileId();
         const category = await serverManager.getProvider().getChannelGroups();
+        await writeGenres(category.js, "channel", profileId);
+        const allowAdult = await getUserAdultAccess(request);
         const filteredCategory = category.js.filter(
-          (group) => initialConfig.playCensored || group.censored != 1,
+          (group: any) => allowAdult || !isAdultGroup(group),
         );
-        await writeGenres(filteredCategory, "channel", profileId);
         return filteredCategory;
-      } catch (err) {
+      } catch (err: any) {
         console.error(err);
         return h
-          .response({ success: false, error: "Failed to refresh groups." })
+          .response({
+            success: false,
+            error: err?.message || "Failed to refresh groups.",
+            trace: err?.stack || String(err),
+          })
           .code(500);
       }
     },
@@ -162,12 +253,18 @@ export const stalkerV2: ServerRoute[] = [
           return h.redirect("/api/v2/refresh-groups");
         }
 
+        const allowAdult = await getUserAdultAccess(request);
+        let availableGroups = groups;
+        if (!allowAdult) {
+          availableGroups = groups.filter((g: any) => !isAdultGroup(g));
+        }
+
         if (all === "true") {
-          return groups;
+          return availableGroups;
         }
 
         const allowedGroups = await getAllowedGroupsForUser(request) ?? initialConfig.groups;
-        const filteredGroups = groups.filter(
+        const filteredGroups = availableGroups.filter(
           (group) =>
             allowedGroups.length === 0 ||
             allowedGroups.includes(group.title),
@@ -188,11 +285,15 @@ export const stalkerV2: ServerRoute[] = [
       try {
         const profileId = await getActiveProfileId();
         const channels = await serverManager.getProvider().getChannels();
-        const filteredChannels = channels.js.data.filter(
-          (channel) =>
-            initialConfig.playCensored || String(channel.censored) !== "1",
+        
+        const allChannels = channels.js.data || [];
+        await writeChannels(allChannels, profileId);
+
+        const allowAdult = await getUserAdultAccess(request);
+        const filteredChannels = allChannels.filter(
+          (channel: any) => allowAdult || String(channel.censored) !== "1",
         );
-        await writeChannels(filteredChannels, profileId);
+
         const mappedChannels = filteredChannels.map(mapChannel);
         const genres = await readGenres("channel", profileId);
         if (genres.length === 0) {
@@ -228,7 +329,11 @@ export const stalkerV2: ServerRoute[] = [
           return h.redirect("/api/v2/refresh-channels");
         }
         const genres = await readGenres("channel", profileId);
-        const mapped = (channels ?? []).map(mapChannel);
+        const allowAdult = await getUserAdultAccess(request);
+        const filtered = (channels ?? []).filter(
+          (c: any) => allowAdult || String(c.censored) !== "1",
+        );
+        const mapped = filtered.map(mapChannel);
         if (genres.length === 0) {
           return mapped.sort((a, b) => a.name.localeCompare(b.name));
         }
@@ -258,17 +363,20 @@ export const stalkerV2: ServerRoute[] = [
       try {
         const profileId = await getActiveProfileId();
         const groups = await serverManager.getProvider().getMoviesGroups();
-        const filteredChannels = groups.js.filter(
-          (channel) => initialConfig.playCensored || channel.censored != 1,
+        const allGroups = groups.js || [];
+        await writeGenres(allGroups, "movie", profileId);
+        const allowAdult = await getUserAdultAccess(request);
+        const filteredChannels = allGroups.filter(
+          (channel: any) => allowAdult || channel.censored != 1,
         );
-        await writeGenres(filteredChannels, "movie", profileId);
         return filteredChannels;
-      } catch (err) {
+      } catch (err: any) {
         console.error(err);
         return h
           .response({
             success: false,
-            error: "Failed to refresh movie groups.",
+            error: err?.message || "Failed to refresh movie groups.",
+            trace: err?.stack || String(err),
           })
           .code(500);
       }
@@ -284,23 +392,28 @@ export const stalkerV2: ServerRoute[] = [
         if (channels.length === 0) {
           return h.redirect("/api/v2/refresh-movie-groups");
         }
+        const allowAdult = await getUserAdultAccess(request);
+        const filtered = channels.filter(
+          (c: any) => allowAdult || !isAdultGroup(c),
+        );
         return {
           success: true,
           page: Number(1),
           pageAtaTime: Number(1),
-          total_items: channels.length,
-          actual_length: channels.length,
-          total_loaded: channels.length,
-          data: channels.sort((a, b) => a.title.localeCompare(b.title)),
+          total_items: filtered.length,
+          actual_length: filtered.length,
+          total_loaded: filtered.length,
+          data: filtered.sort((a, b) => a.title.localeCompare(b.title)),
           errors: false,
           isPortal: initialConfig.providerType === "stalker",
         };
-      } catch (err) {
+      } catch (err: any) {
         console.error(err);
         return h
           .response({
             success: false,
-            error: "Failed to retrieve movie groups.",
+            error: err?.message || "Failed to retrieve movie groups.",
+            trace: err?.stack || String(err),
           })
           .code(500);
       }
@@ -312,14 +425,19 @@ export const stalkerV2: ServerRoute[] = [
     handler: async (request, h) => {
       try {
         const groups = await serverManager.getProvider().getMoviesGroups();
-        const filteredChannels = groups.js.filter(
-          (channel) => initialConfig.playCensored || channel.censored != 1,
+        const allowAdult = await getUserAdultAccess(request);
+        const filteredChannels = (groups.js || []).filter(
+          (channel: any) => allowAdult || channel.censored != 1,
         );
         return { success: true, data: filteredChannels };
-      } catch (err) {
+      } catch (err: any) {
         console.error(err);
         return h
-          .response({ success: false, error: "Failed to reset movies." })
+          .response({
+            success: false,
+            error: err?.message || "Failed to reset movies.",
+            trace: err?.stack || String(err),
+          })
           .code(500);
       }
     },
@@ -342,6 +460,15 @@ export const stalkerV2: ServerRoute[] = [
 
         if (category == 0 && movieId == 0) {
           return h.redirect("/api/v2/movie-groups");
+        }
+
+        const allowAdult = await getUserAdultAccess(request);
+        if (!allowAdult && category && category !== "*" && category !== "0") {
+          const genres = await readGenres("movie", profileId);
+          const currentCategoryObj = genres.find((g: any) => String(g.id) === String(category));
+          if (currentCategoryObj && isAdultGroup(currentCategoryObj)) {
+            return h.response({ error: "Access to 18+ Adult content is disabled for your account." }).code(403);
+          }
         }
 
         // Generate custom parameter key hash
@@ -445,6 +572,15 @@ export const stalkerV2: ServerRoute[] = [
           return h.redirect("/api/v2/series-groups");
         }
 
+        const allowAdult = await getUserAdultAccess(request);
+        if (!allowAdult && category && category !== "*" && category !== "0") {
+          const genres = await readGenres("series", profileId);
+          const currentCategoryObj = genres.find((g: any) => String(g.id) === String(category));
+          if (currentCategoryObj && isAdultGroup(currentCategoryObj)) {
+            return h.response({ error: "Access to 18+ Adult content is disabled for your account." }).code(403);
+          }
+        }
+
         const cacheKey = generateCacheKey("series", query);
 
         if (!search) {
@@ -523,6 +659,14 @@ export const stalkerV2: ServerRoute[] = [
     path: "/api/v2/movie-link",
     handler: async (request, h) => {
       try {
+        const allowAdult = await getUserAdultAccess(request);
+        if (!allowAdult) {
+          const { category_id, censored } = request.query as any;
+          if (censored == 1 || censored === "1") {
+            return h.response({ error: "Access to 18+ Adult content is disabled for your account." }).code(403);
+          }
+        }
+
         const {
           series = "",
           id = "",
@@ -565,10 +709,15 @@ export const stalkerV2: ServerRoute[] = [
         }
 
         return movieLink;
-      } catch (err) {
-        console.error(err);
+      } catch (err: any) {
+        console.error("[/api/v2/movie-link] Failed to retrieve movie link:", err?.stack || err?.message || err);
         return h
-          .response({ success: false, error: "Failed to retrieve movie link." })
+          .response({
+            success: false,
+            error: "Failed to retrieve movie link.",
+            reason: err?.message || String(err),
+            stack: err?.stack,
+          })
           .code(500);
       }
     },
@@ -580,10 +729,12 @@ export const stalkerV2: ServerRoute[] = [
       try {
         const profileId = await getActiveProfileId();
         const groups = await serverManager.getProvider().getSeriesGroups();
-        const filteredChannels = groups.js.filter(
-          (channel) => initialConfig.playCensored || channel.censored != 1,
+        const allGroups = groups.js || [];
+        await writeGenres(allGroups, "series", profileId);
+        const allowAdult = await getUserAdultAccess(request);
+        const filteredChannels = allGroups.filter(
+          (channel: any) => allowAdult || channel.censored != 1,
         );
-        await writeGenres(filteredChannels, "series", profileId);
         return filteredChannels;
       } catch (err) {
         console.error(err);
@@ -606,14 +757,18 @@ export const stalkerV2: ServerRoute[] = [
         if (channels.length === 0) {
           return h.redirect("/api/v2/refresh-series-groups");
         }
+        const allowAdult = await getUserAdultAccess(request);
+        const filtered = channels.filter(
+          (c: any) => allowAdult || !isAdultGroup(c),
+        );
         return {
           success: true,
           page: Number(1),
           pageAtaTime: Number(1),
-          total_items: channels.length,
-          actual_length: channels.length,
-          total_loaded: channels.length,
-          data: channels.sort((a, b) => (a.number || 0) - (b.number || 0)),
+          total_items: filtered.length,
+          actual_length: filtered.length,
+          total_loaded: filtered.length,
+          data: filtered.sort((a, b) => a.title.localeCompare(b.title)),
           errors: false,
           isPortal: initialConfig.providerType === "stalker",
         };

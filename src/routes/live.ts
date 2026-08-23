@@ -277,6 +277,34 @@ export const liveRoutes: ServerRoute[] = [
         proxy?: string;
       };
       if (!cmd) return h.response({ error: "Missing cmd parameter" }).code(400);
+
+      // Verify adult playback permission for user
+      if (id) {
+        try {
+          const { Channel } = await import("@/models/Channel");
+          const { authCheck } = await import("@/utils/jwt");
+          const { User } = await import("@/models/User");
+          const userPayload = authCheck(request);
+
+          let allowAdult = false;
+          if (userPayload?.userId) {
+            const user = await User.findByPk(userPayload.userId);
+            if (user && user.preferences?.allowAdult === true) {
+              allowAdult = true;
+            }
+          }
+
+          if (!allowAdult) {
+            const channel = await Channel.findOne({ where: { id: String(id) } });
+            if (channel && String(channel.censored) === "1") {
+              return h.response({ error: "Access to 18+ Adult content is disabled for your account." }).code(403);
+            }
+          }
+        } catch (e) {
+          logger.error(`Adult check error in live stream: ${e}`);
+        }
+      }
+
       if (id && initialConfig.providerType !== "xtream") {
         stalkerApi.setActiveChannel(id);
       }

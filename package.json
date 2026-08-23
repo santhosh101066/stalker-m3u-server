@@ -19,6 +19,7 @@
     "dotenv": "^17.3.1",
     "follow-redirects": "^1.15.9",
     "google-auth-library": "^10.6.2",
+    "hpagent": "^1.2.0",
     "module-alias": "^2.2.3",
     "node-cache": "^5.1.2",
     "nodemailer": "^8.0.10",

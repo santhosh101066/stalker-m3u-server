@@ -20,6 +20,8 @@ PLATFORM_FLAG="" # Default architecture
 IS_BETA=false
 PORT="3000"
 
+PROXY_URL="${PROXY_URL:-http://172.17.0.1:40000}"
+
 # --- Argument Parsing ---
 for arg in "$@"; do
   case $arg in
@@ -32,6 +34,9 @@ for arg in "$@"; do
     --arch=*)
       ARCH="${arg#*=}"
       PLATFORM_FLAG="--platform $ARCH"
+      ;;
+    --proxy=*)
+      PROXY_URL="${arg#*=}"
       ;;
     deploy|restart|logs)
       COMMAND="$arg"
@@ -50,13 +55,8 @@ COMMAND="${COMMAND:-deploy}"
 
 # --- Helper Functions ---
 function build_and_push() {
-  # 1. Pull remote DB changes first to avoid data loss
-  echo "🔄 Syncing database from remote containers before build..."
-  if [ "$USE_SUDO" = "sudo" ]; then
-    bash ./pull-db.sh --sudo
-  else
-    bash ./pull-db.sh
-  fi
+  # Skip pulling/merging remote DB to preserve server database as-is
+  echo "⏩ Skipping remote DB pull to preserve server database as-is..."
 
   # Inga thaan namba check panrom
   if [ -n "$PLATFORM_FLAG" ]; then
@@ -82,18 +82,30 @@ function deploy_remote() {
   echo "🚀 Deploying on $REMOTE_HOST (Sudo Mode: ${USE_SUDO:-Off})..."
   
   # Ensure remote directories exist and database is copied
-  echo "📂 Creating remote volume directory and copying database..."
+  echo "📂 Ensuring remote volume directory exists..."
   ssh "$REMOTE_HOST" "sudo mkdir -p ~/stalker-data/$IMAGE_NAME/uploads && sudo chmod -R 777 ~/stalker-data/$IMAGE_NAME || true"
-  scp ./database.sqlite "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/database.sqlite"
+  ssh "$REMOTE_HOST" "[ -f ~/stalker-data/$IMAGE_NAME/database.sqlite ] || echo 'Creating remote DB initial copy'" && scp ./database.sqlite "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/database.sqlite" || true
   if [ -d ./uploads ]; then
     echo "📤 Syncing local uploads to remote..."
     scp -r ./uploads/. "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/uploads/"
   fi
   ssh "$REMOTE_HOST" "sudo chmod -R 777 ~/stalker-data/$IMAGE_NAME"
 
+  PROXY_ENV_FLAG=""
+  if [ -n "$PROXY_URL" ]; then
+    echo "🌐 Setting HTTP_PROXY=$PROXY_URL for container..."
+    PROXY_ENV_FLAG="-e HTTP_PROXY=$PROXY_URL -e HTTPS_PROXY=$PROXY_URL"
+  fi
+
   ssh "$REMOTE_HOST" << EOF
     cd "$REMOTE_DIR" || exit
     
+    PROXY_FLAGS=""
+    if [ -n "$PROXY_URL" ]; then
+      echo "🌐 Setting proxy environment variables ($PROXY_URL) for container runtime..."
+      PROXY_FLAGS="-e OUTBOUND_PROXY=$PROXY_URL -e HTTP_PROXY=$PROXY_URL -e HTTPS_PROXY=$PROXY_URL"
+    fi
+
     echo "🛑 Stopping old container..."
     $USE_SUDO docker stop "$IMAGE_NAME" || true
     $USE_SUDO docker rm "$IMAGE_NAME" || true
@@ -107,6 +119,7 @@ function deploy_remote() {
       -p $PORT:3000 \
       -v ~/stalker-data/$IMAGE_NAME:/app/data \
       -e DATABASE_PATH=/app/data/database.sqlite \
+      $PROXY_FLAGS \
       --name "$IMAGE_NAME" "$IMAGE_NAME"
     
     echo "🧹 Cleaning up old images..."

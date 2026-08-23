@@ -25,6 +25,9 @@ const ConfigDefault: Config = {
   tokens: [],
   playCensored: false,
   providerType: "stalker",
+  authType: "mac",
+  signature: "",
+  serialNumberCut: "",
   username: "user",
   password: "password",
 };
@@ -50,6 +53,7 @@ const AppConfigDefault: AppConfig = {
   },
   proxy: {
     secretKey: proxySecret || "default-secret-key-please-change",
+    httpProxy: process.env.OUTBOUND_PROXY || process.env.OUTBOUND_HTTPS_PROXY || process.env.PROXY_URL,
   },
 };
 

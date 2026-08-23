@@ -248,8 +248,8 @@ export class StalkerAPI implements IProvider {
           "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG250 stbapp rv:2.7.3-r7-250 Safari/533.3",
         "X-User-Agent": `model=${initialConfig.stbType || "MAG250"};link=wifi;mac=${initialConfig.mac};pkg=2.24.0-r19-250`,
         Cookie: `mac=${initialConfig.mac}; stb_lang=en; timezone=Europe/London`,
-        Authorization: `Bearer ${token}`,
-        SN: initialConfig.serialNumber!,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(initialConfig.serialNumber ? { SN: initialConfig.serialNumber } : {}),
         "Accept-Encoding": "gzip, deflate, br",
         Accept: "*/*",
         Connection: "keep-alive",
@@ -263,18 +263,31 @@ export class StalkerAPI implements IProvider {
   }
 
   private async performHandshake(token: string = "") {
+    const handshakeParams: Record<string, any> = {
+      type: "stb",
+      action: "handshake",
+      mac: initialConfig.mac,
+      device_id: initialConfig.deviceId1,
+      device_id2: initialConfig.deviceId2,
+      serial_number: initialConfig.serialNumber,
+      stb_type: initialConfig.stbType,
+      JsHttpRequest: "1-xml",
+    };
+
+    if (initialConfig.signature) {
+      handshakeParams.signature = initialConfig.signature;
+    }
+    if (initialConfig.serialNumberCut) {
+      handshakeParams.serial_number_cut = initialConfig.serialNumberCut;
+    }
+    if (initialConfig.authType === "credentials" && initialConfig.username) {
+      handshakeParams.login = initialConfig.username;
+      handshakeParams.password = initialConfig.password || "";
+    }
+
     return httpRequest(
       `${this.getBaseUrl()}${this.getPhpUrl()}`,
-      {
-        type: "stb",
-        action: "handshake",
-        mac: initialConfig.mac,
-        device_id: initialConfig.deviceId1,
-        device_id2: initialConfig.deviceId2,
-        serial_number: initialConfig.serialNumber,
-        stb_type: initialConfig.stbType,
-        JsHttpRequest: "1-xml",
-      },
+      handshakeParams,
       (() => {
         const config = this._getAxiosRequestConfig({}, token, {
           referrer: this.getBaseUrl(),
@@ -479,7 +492,8 @@ export class StalkerAPI implements IProvider {
           },
           device_id: initialConfig.deviceId1,
           device_id2: initialConfig.deviceId2,
-          signature: "",
+          signature: initialConfig.signature || "",
+          serial_number_cut: initialConfig.serialNumberCut || undefined,
           sn: initialConfig.serialNumber,
           mac: initialConfig.mac,
           token: currentToken,
@@ -496,7 +510,8 @@ export class StalkerAPI implements IProvider {
           };
         })(),
       );
-
+      console.log(profile);
+      
       if (typeof profile !== "object" || !profile.js) {
         throw new Error(
           "Profile refresh failed, invalid response. Likely auth failure.",
@@ -506,6 +521,24 @@ export class StalkerAPI implements IProvider {
       if (profile.js.id || profile.js.uid) {
         this.uid = String(profile.js.id || profile.js.uid);
         logger.info(`[StalkerAPI] Set UID to: ${this.uid}`);
+      }
+
+      // Auto-populate device parameters returned from server if not set
+      if (profile.js.device_id && !initialConfig.deviceId1) {
+        initialConfig.deviceId1 = profile.js.device_id;
+        logger.info(`[StalkerAPI] Auto-extracted device_id: ${initialConfig.deviceId1}`);
+      }
+      if (profile.js.device_id2 && !initialConfig.deviceId2) {
+        initialConfig.deviceId2 = profile.js.device_id2;
+        logger.info(`[StalkerAPI] Auto-extracted device_id2: ${initialConfig.deviceId2}`);
+      }
+      if (profile.js.sn && !initialConfig.serialNumber) {
+        initialConfig.serialNumber = profile.js.sn;
+        logger.info(`[StalkerAPI] Auto-extracted serial_number: ${initialConfig.serialNumber}`);
+      }
+      if (profile.js.signature && !initialConfig.signature) {
+        initialConfig.signature = profile.js.signature;
+        logger.info(`[StalkerAPI] Auto-extracted signature: ${initialConfig.signature}`);
       }
 
       if (profile.js.blocked === 1 || profile.js.blocked === "1") {
@@ -605,7 +638,7 @@ export class StalkerAPI implements IProvider {
               }
               continue;
             }
-            throw new Error("Authorization Failed.");
+            throw new Error(`Authorization Failed: Portal response "${typeof response === "string" ? response : JSON.stringify(response)}"`);
           }
 
           if (cacheable) {
