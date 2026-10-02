@@ -81,13 +81,12 @@ function build_and_push() {
 function deploy_remote() {
   echo "🚀 Deploying on $REMOTE_HOST (Sudo Mode: ${USE_SUDO:-Off})..."
   
-  # Ensure remote directories exist and database is copied
+  # Ensure remote directories exist (preserving remote database as-is)
   echo "📂 Ensuring remote volume directory exists..."
   ssh "$REMOTE_HOST" "sudo mkdir -p ~/stalker-data/$IMAGE_NAME/uploads && sudo chmod -R 777 ~/stalker-data/$IMAGE_NAME || true"
-  ssh "$REMOTE_HOST" "[ -f ~/stalker-data/$IMAGE_NAME/database.sqlite ] || echo 'Creating remote DB initial copy'" && scp ./database.sqlite "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/database.sqlite" || true
   if [ -d ./uploads ]; then
     echo "📤 Syncing local uploads to remote..."
-    scp -r ./uploads/. "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/uploads/"
+    scp -r ./uploads/. "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/uploads/" || true
   fi
   ssh "$REMOTE_HOST" "sudo chmod -R 777 ~/stalker-data/$IMAGE_NAME"
 

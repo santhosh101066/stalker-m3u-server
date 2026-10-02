@@ -91,6 +91,8 @@ const init = async () => {
       path.startsWith("/api/proxy") ||
       path.startsWith("/api/media/") ||
       path.startsWith("/api/vod/") ||
+      path.startsWith("/api/user/report-error") ||
+      path.startsWith("/api/clear-cache") ||
       path.startsWith("/api/v2/download") ||
       path.startsWith("/live.m3u8") ||
       path.startsWith("/player/") ||

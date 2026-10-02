@@ -35,6 +35,13 @@ export async function writeChannels(
   profileId?: number,
 ): Promise<void> {
   try {
+    if (!Array.isArray(channels) || channels.length === 0) {
+      console.warn(
+        `[Storage] Ignoring writeChannels: received empty or non-array data. Retaining existing channels in cache.`
+      );
+      return;
+    }
+
     if (profileId !== undefined) {
       await Channel.destroy({ where: { profileId } });
     }
@@ -86,6 +93,13 @@ export async function writeGenres(
   profileId?: number,
 ): Promise<void> {
   try {
+    if (!Array.isArray(genres) || genres.length === 0) {
+      console.warn(
+        `[Storage] Ignoring writeGenres (${type}): received empty or non-array data. Retaining existing genres in cache.`
+      );
+      return;
+    }
+
     if (profileId !== undefined) {
       await Genre.destroy({
         where: { type, profileId },

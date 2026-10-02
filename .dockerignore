@@ -4,3 +4,6 @@ dist
 .DS_Store
 *.log
 temp
+database.sqlite*
+*.sqlite*
+*.bak

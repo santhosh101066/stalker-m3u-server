@@ -2,7 +2,7 @@ import { ServerRoute } from "@hapi/hapi";
 import { User } from "../models/User";
 import { authCheck } from "../utils/jwt";
 import { hashPassword } from "../utils/password";
-import { sendUserApprovedEmail } from "@/utils/email";
+import { sendUserApprovedEmail, sendUserInvitationEmail } from "@/utils/email";
 
 export const userManagementRoutes: ServerRoute[] = [
   {
@@ -36,7 +36,7 @@ export const userManagementRoutes: ServerRoute[] = [
 
       try {
         const payload = request.payload as any;
-        const { email, name, role, isActive, password, allowAdult } = payload;
+        const { email, name, role, isActive, password, allowAdult, sendInvite } = payload;
 
         if (!email || !name) {
           return h.response({ error: "Email and Name are required" }).code(400);
@@ -70,6 +70,22 @@ export const userManagementRoutes: ServerRoute[] = [
           },
           ...passwordFields
         });
+
+        // If admin opted to send an invitation email
+        if (sendInvite) {
+          const proto = request.headers["x-forwarded-proto"] || "http";
+          const host = request.info.host || "stalker.sanpot.in";
+          const portalUrl = `${proto}://${host}`;
+
+          sendUserInvitationEmail(
+            newUser.name,
+            newUser.email,
+            portalUrl,
+            password ? password.trim() : undefined
+          ).catch(err => {
+            console.error("Failed to send user invitation email:", err);
+          });
+        }
 
         // Don't return credentials fields in response
         const resUser = newUser.toJSON() as any;
@@ -181,6 +197,38 @@ export const userManagementRoutes: ServerRoute[] = [
         return { success: true, message: "User deleted successfully" };
       } catch (error) {
         console.error("Error deleting user:", error);
+        return h.response({ error: "Internal Server Error" }).code(500);
+      }
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/admin/users/{id}/invite",
+    handler: async (request, h) => {
+      const userPayload = authCheck(request);
+      if (!userPayload || userPayload.role !== "admin") {
+        return h.response({ error: "Forbidden" }).code(403);
+      }
+
+      try {
+        const id = request.params.id;
+        const user = await User.findByPk(id);
+        if (!user) {
+          return h.response({ error: "User not found" }).code(404);
+        }
+
+        const proto = request.headers["x-forwarded-proto"] || "http";
+        const host = request.info.host || "stalker.sanpot.in";
+        const portalUrl = `${proto}://${host}`;
+
+        const sent = await sendUserInvitationEmail(user.name, user.email, portalUrl);
+        if (!sent) {
+          return h.response({ error: "Failed to send invitation email. Check mail server configuration." }).code(500);
+        }
+
+        return { success: true, message: `Invitation sent to ${user.email}` };
+      } catch (error) {
+        console.error("Error sending invitation:", error);
         return h.response({ error: "Internal Server Error" }).code(500);
       }
     },

@@ -510,7 +510,6 @@ export class StalkerAPI implements IProvider {
           };
         })(),
       );
-      console.log(profile);
       
       if (typeof profile !== "object" || !profile.js) {
         throw new Error(
@@ -632,9 +631,9 @@ export class StalkerAPI implements IProvider {
             if (attempts < maxAttempts) {
               if (!this.profileRefreshPromise) {
                 this.cache.del("auth_token");
-                this.getToken(true).catch((err) =>
-                  logger.error(`Token refresh failed: ${err}`),
-                );
+                await this.getToken(true);
+              } else {
+                await this.profileRefreshPromise;
               }
               continue;
             }
@@ -642,8 +641,20 @@ export class StalkerAPI implements IProvider {
           }
 
           if (cacheable) {
-            const ttl = this.getCacheTTL(params.action);
-            this.cache.set(cacheKey, response, ttl);
+            // Do not cache if response is empty, has an empty data array, or has error
+            const hasData =
+              response &&
+              (typeof response !== "object" ||
+                (response.js &&
+                  (!Array.isArray(response.js.data) ||
+                    response.js.data.length > 0)) ||
+                (Array.isArray(response.js) && response.js.length > 0) ||
+                (Array.isArray(response) && response.length > 0));
+
+            if (hasData) {
+              const ttl = this.getCacheTTL(params.action);
+              this.cache.set(cacheKey, response, ttl);
+            }
           }
           return response;
         } catch (error: any) {
@@ -798,7 +809,8 @@ export class StalkerAPI implements IProvider {
     download: number;
     cmd?: string;
   }) {
-    const resolvedCmd = cmd || `/media/file_${id}.mpg`;
+    const fallbackCmd = `/media/file_${id}.mpg`;
+    const primaryCmd = cmd || fallbackCmd;
     const params = {
       type: "vod",
       action: "create_link",
@@ -807,10 +819,26 @@ export class StalkerAPI implements IProvider {
       download,
       forced_storage: "",
       series: Number(series),
-      cmd: resolvedCmd,
+      cmd: primaryCmd,
     };
 
-    return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
+    try {
+      const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
+      const streamCmd = result?.js?.cmd || result?.cmd;
+      if (streamCmd || primaryCmd === fallbackCmd) {
+        return result;
+      }
+      logger.warn(`[StalkerAPI] Primary cmd (${primaryCmd}) did not return stream URL, falling back to ${fallbackCmd}`);
+    } catch (err) {
+      if (primaryCmd === fallbackCmd) throw err;
+      logger.warn(`[StalkerAPI] Primary cmd (${primaryCmd}) failed (${err}), falling back to ${fallbackCmd}`);
+    }
+
+    // Fallback attempt
+    return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
+      ...params,
+      cmd: fallbackCmd,
+    });
   }
 
   async getSeriesLink({
@@ -824,8 +852,9 @@ export class StalkerAPI implements IProvider {
     download: number;
     cmd?: string;
   }) {
-    const resolvedCmd = cmd || (initialConfig.contextPath === "" ? String(id) : `/media/file_${id}.mpg`);
-    return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
+    const fallbackCmd = `/media/file_${id}.mpg`;
+    const primaryCmd = cmd || (initialConfig.contextPath === "" ? String(id) : fallbackCmd);
+    const params = {
       type: "vod",
       action: "create_link",
       force_ch_link_check: "0",
@@ -833,8 +862,31 @@ export class StalkerAPI implements IProvider {
       download,
       forced_stop_range: "",
       series: series,
-      cmd: resolvedCmd,
-    });
+      cmd: primaryCmd,
+    };
+
+    try {
+      const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
+      const streamCmd = result?.js?.cmd || result?.cmd;
+      if (streamCmd && result?.js?.error !== "nothing_to_play") {
+        return result;
+      }
+      if (primaryCmd !== fallbackCmd) {
+        logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) returned error or empty, falling back to ${fallbackCmd}`);
+        return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
+          ...params,
+          cmd: fallbackCmd,
+        });
+      }
+      return result;
+    } catch (err) {
+      if (primaryCmd === fallbackCmd) throw err;
+      logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) failed (${err}), falling back to ${fallbackCmd}`);
+      return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
+        ...params,
+        cmd: fallbackCmd,
+      });
+    }
   }
 
   async getSeriesGroups() {

@@ -74,6 +74,9 @@ export async function handleProxyStream(
   hapiResponse.header("Access-Control-Allow-Origin", "*");
   hapiResponse.header("Access-Control-Allow-Methods", "GET, OPTIONS");
   hapiResponse.header("Access-Control-Allow-Headers", "Content-Type, Range");
+  hapiResponse.header("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  hapiResponse.header("Pragma", "no-cache");
+  hapiResponse.header("Expires", "0");
 
   return hapiResponse;
 }
@@ -174,16 +177,41 @@ export const proxy: ServerRoute[] = [
           );
         }
 
-        const resp = await httpClient.get<string>(playlistUrl, {
-          responseType: "text",
-          headers,
-          timeout: 15000,
-        });
+        let resp: any;
+        let lastErr: any;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            resp = await httpClient.get<string>(playlistUrl, {
+              responseType: "text",
+              headers,
+              timeout: 15000,
+            });
+            if (resp && resp.status >= 200 && resp.status < 300) {
+              break;
+            }
+            if (resp && resp.status === 404 && attempt < 2) {
+              console.warn(
+                `[SmartProxy] 404 on attempt ${attempt + 1} for ${playlistUrl}, retrying in 500ms...`
+              );
+              await new Promise((r) => setTimeout(r, 500));
+              continue;
+            }
+          } catch (err: any) {
+            lastErr = err;
+            if (attempt < 2) {
+              console.warn(
+                `[SmartProxy] Attempt ${attempt + 1} failed (${err.message}), retrying in 500ms...`
+              );
+              await new Promise((r) => setTimeout(r, 500));
+            }
+          }
+        }
 
-        if (resp.status < 200 || resp.status >= 300) {
+        if (!resp || resp.status < 200 || resp.status >= 300) {
+          const status = resp?.status || lastErr?.response?.status || 500;
           return h
             .response({ error: "Failed to fetch stream" })
-            .code(resp.status);
+            .code(status);
         }
 
         const body = resp.data || "";
@@ -231,7 +259,9 @@ export const proxy: ServerRoute[] = [
         return h
           .response(rewritten)
           .type("application/vnd.apple.mpegurl")
-          .header("Cache-Control", "no-cache");
+          .header("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate")
+          .header("Pragma", "no-cache")
+          .header("Expires", "0");
       } catch (err: any) {
         console.error("[/proxy] error:", err?.message || err);
         return h.response({ error: "Failed to proxy playlist" }).code(500);

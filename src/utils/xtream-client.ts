@@ -124,8 +124,17 @@ export class XtreamClient implements IProvider {
         timeout: 120000, // 120 s — prevents server timeout on massive upstream payloads
       })
       .then((response) => {
-        this.cache.set(cacheKey, response.data);
-        return response.data;
+        const data = response.data;
+        const hasData =
+          data &&
+          (typeof data !== "object" ||
+            (Array.isArray(data) && data.length > 0) ||
+            (!Array.isArray(data) && Object.keys(data).length > 0));
+
+        if (hasData) {
+          this.cache.set(cacheKey, data);
+        }
+        return data;
       })
       .catch((error) => {
         console.error("XtreamClient request failed:", error?.message ?? error);

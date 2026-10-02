@@ -115,10 +115,14 @@ export const authRoutes: ServerRoute[] = [
             sendAdminApprovalRequest(name, email).catch(err => {
               console.error("Failed to send admin approval email:", err);
             });
-            return h.response({ error: "Access Denied. Your request for access has been submitted. Please wait for administrator approval." }).code(403);
+            return h.response({ 
+              error: "Registration submitted! Your account is pending administrator approval. You will be able to access the portal once approved." 
+            }).code(403);
           }
           if (!user.isActive) {
-            return h.response({ error: "Access Denied. Your account is pending administrator approval." }).code(403);
+            return h.response({ 
+              error: "Your account is pending administrator approval. You will receive access once approved by the administrator." 
+            }).code(403);
           }
           // If active user, update avatar if changed
           if (avatarUrl && user.avatarUrl !== avatarUrl) {
@@ -385,10 +389,8 @@ export const authRoutes: ServerRoute[] = [
           expiresAt
         });
 
-        // Resolve absolute URL dynamically based on host
-        console.log(request);
-        
-        const host = request.info.host || "localhost:3000";
+        // Resolve verification URL dynamically based on request host / headers
+        const host = request.headers["x-forwarded-host"] || request.info.host || "localhost:3000";
         const proto = request.headers["x-forwarded-proto"] || "http";
         const verificationUrl = `${proto}://${host}/#/verify?code=${userCode}`;
 

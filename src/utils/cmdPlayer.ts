@@ -1,5 +1,4 @@
-import { stalkerApi } from "./stalker";
-
+import { serverManager } from "@/serverManager";
 import { logger } from "./logger";
 
 const pendingCmds = new Map<string, Promise<string | null>>();
@@ -18,12 +17,12 @@ export async function cmdPlayerV2(cmd: string, startTime?: number, endTime?: num
 
     while (attempts < maxAttempts) {
       try {
-        const response = await stalkerApi.getChannelLink(cmd, startTime, endTime);
+        const response = await serverManager.getProvider().getChannelLink(cmd, startTime, endTime);
         if (response && response.js && response.js.cmd) {
           return response.js.cmd;
         }
         logger.warn(
-          `[cmdPlayerV2] Attempt ${attempts + 1} failed to resolve URL for ${cmd}. Retrying...`,
+          `[cmdPlayerV2] Attempt ${attempts + 1} failed to resolve URL for ${cmd}. Response: ${JSON.stringify(response || null)}. Retrying...`,
         );
       } catch (err) {
         logger.error(`[cmdPlayerV2] Error on attempt ${attempts + 1}: ${err}`);

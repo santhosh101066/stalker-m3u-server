@@ -531,8 +531,8 @@ export const stalkerV2: ServerRoute[] = [
           isPortal: initialConfig.providerType === "stalker",
         };
 
-        // Write payload to DB Cache table if not a volatile search operation
-        if (!search && res && res.js) {
+        // Write payload to DB Cache table if not a volatile search operation and data is not empty
+        if (!search && res && res.js && firstPageData.length > 0) {
           await ContentCache.upsert({
             profileId,
             cacheKey,
@@ -609,7 +609,18 @@ export const stalkerV2: ServerRoute[] = [
         });
 
         if (res && res.js && Array.isArray(res.js.data)) {
-          res.js.data = res.js.data.map((item: any) => {
+          const isTopLevelSeriesList = !movieId && !seasonId && !episodeId;
+          let list = res.js.data;
+          if (isTopLevelSeriesList) {
+            list = list.filter(
+              (item: any) =>
+                item.is_series == 1 ||
+                item.is_series === "1" ||
+                item.is_series === true ||
+                (Array.isArray(item.series) && item.series.length > 0)
+            );
+          }
+          res.js.data = list.map((item: any) => {
             const isEpisode =
               !!seasonId || !!item.series_number || item.is_episode;
             return {
@@ -636,7 +647,7 @@ export const stalkerV2: ServerRoute[] = [
           isPortal: initialConfig.providerType === "stalker",
         };
 
-        if (!search && res && res.js) {
+        if (!search && res && res.js && firstPageData.length > 0) {
           await ContentCache.upsert({
             profileId,
             cacheKey,
@@ -708,7 +719,11 @@ export const stalkerV2: ServerRoute[] = [
           }
         }
 
-        return movieLink;
+        return h
+          .response(movieLink)
+          .header("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate")
+          .header("Pragma", "no-cache")
+          .header("Expires", "0");
       } catch (err: any) {
         console.error("[/api/v2/movie-link] Failed to retrieve movie link:", err?.stack || err?.message || err);
         return h
@@ -791,7 +806,11 @@ export const stalkerV2: ServerRoute[] = [
         const channelLink = await serverManager
           .getProvider()
           .getChannelLink(request.query.cmd as any);
-        return channelLink;
+        return h
+          .response(channelLink)
+          .header("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate")
+          .header("Pragma", "no-cache")
+          .header("Expires", "0");
       } catch (err) {
         console.error(err);
         return h
@@ -972,6 +991,9 @@ export const stalkerV2: ServerRoute[] = [
                       proxyResponse.header(key, value.toString());
                     }
                   }
+                  if (!response.headers["content-disposition"]) {
+                    proxyResponse.header("Content-Disposition", `attachment; filename="media_${id || "download"}.mp4"`);
+                  }
                   proxyResponse.code(response.status);
                   return proxyResponse;
                 }
@@ -1035,6 +1057,9 @@ export const stalkerV2: ServerRoute[] = [
                     proxyResponse.header(key, value.toString());
                   }
                 }
+                if (!response.headers["content-disposition"]) {
+                  proxyResponse.header("Content-Disposition", `attachment; filename="media_${id || "download"}.mp4"`);
+                }
                 proxyResponse.code(response.status);
                 return proxyResponse;
               }
@@ -1065,6 +1090,9 @@ export const stalkerV2: ServerRoute[] = [
                 if (value && headersToCopy.includes(key.toLowerCase())) {
                   proxyResponse.header(key, value.toString());
                 }
+              }
+              if (!response.headers["content-disposition"]) {
+                proxyResponse.header("Content-Disposition", `attachment; filename="media_${id || "download"}.mp4"`);
               }
               proxyResponse.code(response.status);
               return proxyResponse;
@@ -1127,6 +1155,9 @@ export const stalkerV2: ServerRoute[] = [
           if (value && headersToCopy.includes(key.toLowerCase())) {
             proxyResponse.header(key, value.toString());
           }
+        }
+        if (!response.headers["content-disposition"]) {
+          proxyResponse.header("Content-Disposition", `attachment; filename="media_download.mp4"`);
         }
 
         proxyResponse.code(response.status);

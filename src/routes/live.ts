@@ -51,32 +51,42 @@ async function populateCache(cmd: string): Promise<void> {
     const masterUrl = await cmdPlayerV2(cmd);
     if (!masterUrl) throw new Error("Stream Not Found");
 
+    logger.info(`[populateCache] Fetching master playlist for ${cmd}: ${masterUrl}`);
     const masterRes = await axios.get(masterUrl, {
       headers: { "User-Agent": "VLC/3.0.18" },
-      timeout: 5000
+      timeout: 8000,
     });
 
-    const baseUrl = masterUrl.substring(0, masterUrl.lastIndexOf("/") + 1);
-    const lines = masterRes.data.split("\n");
+    const finalUrl = (masterRes as any)?.request?.res?.responseUrl || masterUrl;
+    const baseUrl = finalUrl.substring(0, finalUrl.lastIndexOf("/") + 1);
+    const rawLines = typeof masterRes.data === "string" ? masterRes.data.split("\n") : [];
 
-    let subpath = lines.find(
-      (l: string) => l.includes(".m3u8") && !l.startsWith("#"),
-    );
+    let subpath = rawLines.find(
+      (l: string) => l.trim().includes(".m3u8") && !l.trim().startsWith("#"),
+    )?.trim();
 
-    if (!subpath) throw new Error("No Sub-playlist found in Master");
+    let playlistData = masterRes.data;
+    let finalBaseUrl = baseUrl;
 
-    const subUrl = new URL(subpath, baseUrl).href;
-    const mediaRes = await axios.get(subUrl, {
-      headers: { "User-Agent": "VLC/3.0.18" },
-    });
+    if (subpath) {
+      const subUrl = new URL(subpath, baseUrl).href;
+      logger.info(`[populateCache] Found sub-playlist ${subpath}, fetching: ${subUrl}`);
+      const mediaRes = await axios.get(subUrl, {
+        headers: { "User-Agent": "VLC/3.0.18" },
+        timeout: 8000,
+      });
+      playlistData = mediaRes.data;
+      finalBaseUrl = subUrl.substring(0, subUrl.lastIndexOf("/") + 1);
+    } else {
+      logger.info(`[populateCache] No subpath found; treating master as direct media playlist.`);
+    }
 
-    const finalBaseUrl = subUrl.substring(0, subUrl.lastIndexOf("/") + 1);
-
-    const seqMatch = mediaRes.data.match(sequenceRegex);
+    const seqMatch = typeof playlistData === "string" ? playlistData.match(sequenceRegex) : null;
     let currentSeq = seqMatch ? parseInt(seqMatch[1], 10) : 0;
 
     const segments = new Map<number, string>();
-    mediaRes.data.split("\n").forEach((line: string) => {
+    const lines = typeof playlistData === "string" ? playlistData.split("\n") : [];
+    lines.forEach((line: string) => {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) return;
 
@@ -85,7 +95,7 @@ async function populateCache(cmd: string): Promise<void> {
     });
 
     logger.info(
-      `Successfully cached ${segments.size} segments. Start Seq: ${seqMatch ? seqMatch[1] : 0}`,
+      `[populateCache] Successfully cached ${segments.size} segments for ${cmd}. Start Seq: ${seqMatch ? seqMatch[1] : 0}`,
     );
     cache.set(cmd, { baseUrl: finalBaseUrl, segments, subpath } as CacheRecord);
   };
@@ -150,108 +160,89 @@ async function handleProxy(cmd: string, play: string | undefined, h: any) {
       return res;
     };
 
+    let targetUrl: string;
+    let isSubpathRequest = false;
+
     if (play === "1" && record.subpath) {
-      const subUrl = new URL(record.subpath, record.baseUrl).href;
-      let res = await fetchPlaylist(subUrl, true);
-
-      if ((res as any).isBoom) return res;
-
-      if (!res.data || res.status === 403) {
-        const newMasterUrl = await cmdPlayerV2(cmd);
-        if (!newMasterUrl)
-          return h.response({ error: "Stream Not Found" }).code(404);
-
-        const newBaseUrl = newMasterUrl.substring(
-          0,
-          newMasterUrl.lastIndexOf("/") + 1,
-        );
-        const refreshedRes = await axios.get(newMasterUrl, {
-          validateStatus: () => true,
-        });
-
-        if (
-          refreshedRes.status < 200 ||
-          refreshedRes.status >= 300 ||
-          !refreshedRes.data
-        ) {
-          return h
-            .response({ error: `Upstream Error ${refreshedRes.status}` })
-            .code(refreshedRes.status);
-        }
-
-        record.baseUrl = newBaseUrl;
-        record.subpath = (refreshedRes as AxiosResponse).data
-          .split("\n")
-          .find((line: string) => line.match(".m3u8"));
-
-        if (!record.subpath) {
-          return h.response({ error: "No valid subpath found" }).code(404);
-        }
-
-        const subUrl = new URL(record.subpath, record.baseUrl).href;
-        res = await fetchPlaylist(subUrl, true);
-        cache.set(cmd, record as CacheRecord);
-      }
-
-      const seqMatch = (res as AxiosResponse).data.match(sequenceRegex);
-      let currentSeq = seqMatch ? parseInt(seqMatch[1], 10) : 0;
-
-      const lines = (res as AxiosResponse).data.split("\n");
-      const modifiedLines = lines.map((line: string) => {
-        if (line.startsWith("#") || line.trim() === "") return line;
-        if (line.match(".m3u8")) return line;
-
-        const resourceId = `${cmd}<_>${currentSeq}`;
-        record.segments.set(currentSeq, line);
-        currentSeq++;
-
-        return generateSignedUrl(resourceId);
-      });
-
-      cache.set(cmd, record as CacheRecord);
-
-      return h
-        .response(modifiedLines.join("\n"))
-        .type("application/vnd.apple.mpegurl");
+      targetUrl = new URL(record.subpath, record.baseUrl).href;
+      isSubpathRequest = true;
     } else {
       const masterUrl = await cmdPlayerV2(cmd);
-      if (!masterUrl)
-        return h.response({ error: "Stream Not Found" }).code(404);
-      const res = await fetchPlaylist(masterUrl);
-      if ((res as any).isBoom) return res;
+      if (!masterUrl) return h.response({ error: "Stream Not Found" }).code(404);
+      targetUrl = masterUrl;
+    }
 
-      const seqMatch = (res as AxiosResponse).data.match(sequenceRegex);
-      let currentSeq = seqMatch ? parseInt(seqMatch[1], 10) : 0;
+    let res = await fetchPlaylist(targetUrl, isSubpathRequest);
+    if ((res as any).isBoom) return res;
 
-      const lines = (res as AxiosResponse).data.split("\n");
-      const modifiedLines = lines.map((line: string) => {
-        if (line.startsWith("#") || line.trim() === "") return line;
+    // If initial fetch fails or is unauthorized, refresh master URL once
+    if (!res.data || res.status === 403 || res.status >= 400) {
+      const newMasterUrl = await cmdPlayerV2(cmd);
+      if (!newMasterUrl) return h.response({ error: "Stream Not Found" }).code(404);
 
-        if (line.match(".m3u8")) {
-          record.subpath = line;
-          cache.set(cmd, record as CacheRecord);
-          return `/live.m3u8?cmd=${encodeURIComponent(cmd)}&play=1`;
-        }
-
-        const resourceId = `${cmd}<_>${currentSeq}`;
-        record.segments.set(currentSeq, line);
-        currentSeq++;
-
-        return generateSignedUrl(resourceId);
+      const newBaseUrl = newMasterUrl.substring(0, newMasterUrl.lastIndexOf("/") + 1);
+      const refreshedRes = await axios.get(newMasterUrl, {
+        headers: { "User-Agent": "VLC/3.0.18" },
+        validateStatus: () => true,
       });
 
+      if (refreshedRes.status < 200 || refreshedRes.status >= 300 || !refreshedRes.data) {
+        return h.response({ error: `Upstream Error ${refreshedRes.status}` }).code(refreshedRes.status);
+      }
+
+      record.baseUrl = newBaseUrl;
+      const sub = (refreshedRes as AxiosResponse).data
+        .split("\n")
+        .find((line: string) => line.trim().includes(".m3u8") && !line.trim().startsWith("#"))
+        ?.trim();
+
+      record.subpath = sub;
+      if (sub) {
+        targetUrl = new URL(sub, newBaseUrl).href;
+        res = await fetchPlaylist(targetUrl, true);
+      } else {
+        res = refreshedRes;
+      }
       cache.set(cmd, record as CacheRecord);
-      return h
-        .response(modifiedLines.join("\n"))
-        .type("application/vnd.apple.mpegurl");
     }
+
+    const playlistText = typeof res.data === "string" ? res.data : "";
+    const seqMatch = playlistText.match(sequenceRegex);
+    let currentSeq = seqMatch ? parseInt(seqMatch[1], 10) : 0;
+
+    const lines = playlistText.split("\n");
+    const hasSubplaylist = lines.some((l: string) => l.trim().includes(".m3u8") && !l.trim().startsWith("#"));
+
+    const modifiedLines = lines.map((line: string) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("#") || trimmed === "") return line;
+
+      if (trimmed.includes(".m3u8")) {
+        record.subpath = trimmed;
+        cache.set(cmd, record as CacheRecord);
+        return `/live.m3u8?cmd=${encodeURIComponent(cmd)}&play=1`;
+      }
+
+      const resourceId = `${cmd}<_>${currentSeq}`;
+      record.segments.set(currentSeq, trimmed);
+      currentSeq++;
+
+      return generateSignedUrl(resourceId);
+    });
+
+    cache.set(cmd, record as CacheRecord);
+    return h.response(modifiedLines.join("\n")).type("application/vnd.apple.mpegurl");
   } catch (error: any) {
     const message = error.message || String(error);
-    logger.error(`Error: ${(error as Error)?.stack ?? error}`);
+    logger.error(`[live.m3u8] Error generating live stream for cmd="${cmd}": ${message}`, {
+      stack: (error as Error)?.stack,
+      cmd,
+      play,
+    });
 
     if (axios.isAxiosError(error) && error.response) {
       return h
-        .response({ error: "Upstream Error" })
+        .response({ error: `Upstream Error: ${error.response.status} ${error.response.statusText || ""}`.trim() })
         .code(error.response.status);
     }
 
@@ -259,7 +250,7 @@ async function handleProxy(cmd: string, play: string | undefined, h: any) {
       return h.response({ error: "Stream Not Found" }).code(404);
     }
 
-    return h.response({ error: "Failed to generate URL" }).code(500);
+    return h.response({ error: message || "Failed to generate URL" }).code(500);
   }
 }
 
@@ -279,30 +270,34 @@ export const liveRoutes: ServerRoute[] = [
       if (!cmd) return h.response({ error: "Missing cmd parameter" }).code(400);
 
       // Verify adult playback permission for user
-      if (id) {
-        try {
-          const { Channel } = await import("@/models/Channel");
-          const { authCheck } = await import("@/utils/jwt");
-          const { User } = await import("@/models/User");
-          const userPayload = authCheck(request);
+      try {
+        const { Channel } = await import("@/models/Channel");
+        const { authCheck } = await import("@/utils/jwt");
+        const { User } = await import("@/models/User");
+        const userPayload = authCheck(request);
 
-          let allowAdult = false;
-          if (userPayload?.userId) {
-            const user = await User.findByPk(userPayload.userId);
-            if (user && user.preferences?.allowAdult === true) {
-              allowAdult = true;
-            }
+        let allowAdult = false;
+        if (userPayload?.userId) {
+          const user = await User.findByPk(userPayload.userId);
+          if (user && user.preferences?.allowAdult === true) {
+            allowAdult = true;
           }
-
-          if (!allowAdult) {
-            const channel = await Channel.findOne({ where: { id: String(id) } });
-            if (channel && String(channel.censored) === "1") {
-              return h.response({ error: "Access to 18+ Adult content is disabled for your account." }).code(403);
-            }
-          }
-        } catch (e) {
-          logger.error(`Adult check error in live stream: ${e}`);
         }
+
+        if (!allowAdult) {
+          const channel = id
+            ? await Channel.findOne({ where: { id: String(id) } })
+            : await Channel.findOne({ where: { cmd: String(cmd) } });
+          if (channel && String(channel.censored) === "1") {
+            return h
+              .response({
+                error: "Access to 18+ Adult content is disabled for your account.",
+              })
+              .code(403);
+          }
+        }
+      } catch (e) {
+        logger.error(`Adult check error in live stream: ${e}`);
       }
 
       if (id && initialConfig.providerType !== "xtream") {
