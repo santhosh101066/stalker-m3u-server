@@ -1,4 +1,15 @@
-import "dotenv/config";
+import dotenv from "dotenv";
+import path from "path";
+
+// Load default local .env first
+dotenv.config();
+
+// If DATABASE_PATH is set (such as inside Docker mounted volume /app/data/database.sqlite),
+// also load .env from that mounted volume directory if present, allowing persistent env overrides.
+if (process.env.DATABASE_PATH) {
+  const customEnvPath = path.join(path.dirname(process.env.DATABASE_PATH), ".env");
+  dotenv.config({ path: customEnvPath });
+}
 import { initialConfig, serverConfig } from "@/config/server";
 import { playlistRoutes } from "./routes/playlist";
 import { liveRoutes } from "./routes/live";
@@ -8,7 +19,6 @@ import Hapi from "@hapi/hapi";
 import Inert from "@hapi/inert";
 import { serverManager } from "./serverManager";
 import { stalkerV2 } from "./routes/stalkerV2";
-import path from "path";
 import { proxy } from "./routes/proxy";
 import { stalkerApi } from "./utils/stalker";
 import { portalProxy } from "./routes/portalProxy";

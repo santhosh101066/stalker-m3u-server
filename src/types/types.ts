@@ -25,7 +25,9 @@ export interface Config extends BaseConfig {
   tokens: string[];
   proxy: boolean;
   playCensored: boolean;
+  nativeCmd?: boolean;
   providerType?: 'stalker' | 'xtream';
+
   authType?: 'credentials' | 'mac';
   signature?: string;
   serialNumberCut?: string;

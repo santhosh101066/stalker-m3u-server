@@ -20,7 +20,7 @@ PLATFORM_FLAG="" # Default architecture
 IS_BETA=false
 PORT="3000"
 
-PROXY_URL="${PROXY_URL:-http://172.17.0.1:40000}"
+PROXY_URL="${PROXY_URL:-${HTTP_PROXY:-}}"
 
 # --- Argument Parsing ---
 for arg in "$@"; do
@@ -83,27 +83,28 @@ function deploy_remote() {
   
   # Ensure remote directories exist (preserving remote database as-is)
   echo "📂 Ensuring remote volume directory exists..."
-  ssh "$REMOTE_HOST" "sudo mkdir -p ~/stalker-data/$IMAGE_NAME/uploads && sudo chmod -R 777 ~/stalker-data/$IMAGE_NAME || true"
+  REMOTE_USER_HOME=$(ssh "$REMOTE_HOST" "echo \$HOME")
+  REMOTE_DATA_DIR="${REMOTE_USER_HOME}/stalker-data/${IMAGE_NAME}"
+
+  ssh "$REMOTE_HOST" "sudo mkdir -p ${REMOTE_DATA_DIR}/uploads && sudo chmod -R 777 ${REMOTE_DATA_DIR} || true"
   if [ -d ./uploads ]; then
     echo "📤 Syncing local uploads to remote..."
-    scp -r ./uploads/. "$REMOTE_HOST:~/stalker-data/$IMAGE_NAME/uploads/" || true
+    scp -r ./uploads/. "$REMOTE_HOST:${REMOTE_DATA_DIR}/uploads/" || true
   fi
-  ssh "$REMOTE_HOST" "sudo chmod -R 777 ~/stalker-data/$IMAGE_NAME"
+  if [ -f .env ]; then
+    echo "🔐 Syncing environment configurations (.env) to remote..."
+    scp .env "$REMOTE_HOST:${REMOTE_DATA_DIR}/.env" || true
+  fi
+  ssh "$REMOTE_HOST" "sudo chmod -R 777 ${REMOTE_DATA_DIR}"
 
-  PROXY_ENV_FLAG=""
+  PROXY_FLAGS=""
   if [ -n "$PROXY_URL" ]; then
-    echo "🌐 Setting HTTP_PROXY=$PROXY_URL for container..."
-    PROXY_ENV_FLAG="-e HTTP_PROXY=$PROXY_URL -e HTTPS_PROXY=$PROXY_URL"
+    echo "🌐 Setting proxy environment variables ($PROXY_URL) for container runtime..."
+    PROXY_FLAGS="-e OUTBOUND_PROXY=$PROXY_URL -e HTTP_PROXY=$PROXY_URL -e HTTPS_PROXY=$PROXY_URL"
   fi
 
   ssh "$REMOTE_HOST" << EOF
     cd "$REMOTE_DIR" || exit
-    
-    PROXY_FLAGS=""
-    if [ -n "$PROXY_URL" ]; then
-      echo "🌐 Setting proxy environment variables ($PROXY_URL) for container runtime..."
-      PROXY_FLAGS="-e OUTBOUND_PROXY=$PROXY_URL -e HTTP_PROXY=$PROXY_URL -e HTTPS_PROXY=$PROXY_URL"
-    fi
 
     echo "🛑 Stopping old container..."
     $USE_SUDO docker stop "$IMAGE_NAME" || true
@@ -113,11 +114,22 @@ function deploy_remote() {
     $USE_SUDO docker load < "$TAR_NAME"
     rm "$TAR_NAME"
 
-    echo "🚀 Starting container with persistent volume..."
+    ENV_FILE_FLAG=""
+    if [ -f "${REMOTE_DATA_DIR}/.env" ]; then
+      ENV_FILE_FLAG="--env-file ${REMOTE_DATA_DIR}/.env"
+    fi
+
+    if [ -n "$PROXY_URL" ]; then
+      echo "🚀 Starting container with persistent volume and proxy ($PROXY_URL)..."
+    else
+      echo "🚀 Starting container with persistent volume (Direct connection, no proxy)..."
+    fi
+
     $USE_SUDO docker run -d --restart=always \
       -p $PORT:3000 \
-      -v ~/stalker-data/$IMAGE_NAME:/app/data \
+      -v "${REMOTE_DATA_DIR}:/app/data" \
       -e DATABASE_PATH=/app/data/database.sqlite \
+      \$ENV_FILE_FLAG \
       $PROXY_FLAGS \
       --name "$IMAGE_NAME" "$IMAGE_NAME"
     

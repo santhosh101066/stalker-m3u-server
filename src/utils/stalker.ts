@@ -809,8 +809,10 @@ export class StalkerAPI implements IProvider {
     download: number;
     cmd?: string;
   }) {
-    const fallbackCmd = `/media/file_${id}.mpg`;
-    const primaryCmd = cmd || fallbackCmd;
+    const hardcodedCmd = `/media/file_${id}.mpg`;
+    const primaryCmd = initialConfig.nativeCmd ? (cmd || hardcodedCmd) : (hardcodedCmd || cmd);
+    const secondaryCmd = primaryCmd === cmd ? hardcodedCmd : cmd;
+
     const params = {
       type: "vod",
       action: "create_link",
@@ -825,20 +827,21 @@ export class StalkerAPI implements IProvider {
     try {
       const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
       const streamCmd = result?.js?.cmd || result?.cmd;
-      if (streamCmd || primaryCmd === fallbackCmd) {
+      if (streamCmd || !secondaryCmd || primaryCmd === secondaryCmd) {
         return result;
       }
-      logger.warn(`[StalkerAPI] Primary cmd (${primaryCmd}) did not return stream URL, falling back to ${fallbackCmd}`);
+      logger.warn(`[StalkerAPI] Primary cmd (${primaryCmd}) did not return stream URL, trying secondary cmd (${secondaryCmd})`);
     } catch (err) {
-      if (primaryCmd === fallbackCmd) throw err;
-      logger.warn(`[StalkerAPI] Primary cmd (${primaryCmd}) failed (${err}), falling back to ${fallbackCmd}`);
+      if (!secondaryCmd || primaryCmd === secondaryCmd) throw err;
+      logger.warn(`[StalkerAPI] Primary cmd (${primaryCmd}) failed (${err}), trying secondary cmd (${secondaryCmd})`);
     }
 
-    // Fallback attempt
-    return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
-      ...params,
-      cmd: fallbackCmd,
-    });
+    if (secondaryCmd) {
+      return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
+        ...params,
+        cmd: secondaryCmd,
+      });
+    }
   }
 
   async getSeriesLink({
@@ -852,8 +855,11 @@ export class StalkerAPI implements IProvider {
     download: number;
     cmd?: string;
   }) {
-    const fallbackCmd = `/media/file_${id}.mpg`;
-    const primaryCmd = cmd || (initialConfig.contextPath === "" ? String(id) : fallbackCmd);
+    const hardcodedCmd = `/media/file_${id}.mpg`;
+    const defaultNonNativeCmd = initialConfig.contextPath === "" ? String(id) : hardcodedCmd;
+    const primaryCmd = initialConfig.nativeCmd ? (cmd || defaultNonNativeCmd) : defaultNonNativeCmd;
+    const secondaryCmd = primaryCmd === cmd ? defaultNonNativeCmd : (cmd || hardcodedCmd);
+
     const params = {
       type: "vod",
       action: "create_link",
@@ -871,20 +877,20 @@ export class StalkerAPI implements IProvider {
       if (streamCmd && result?.js?.error !== "nothing_to_play") {
         return result;
       }
-      if (primaryCmd !== fallbackCmd) {
-        logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) returned error or empty, falling back to ${fallbackCmd}`);
+      if (secondaryCmd && primaryCmd !== secondaryCmd) {
+        logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) returned error or empty, trying secondary cmd (${secondaryCmd})`);
         return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
           ...params,
-          cmd: fallbackCmd,
+          cmd: secondaryCmd,
         });
       }
       return result;
     } catch (err) {
-      if (primaryCmd === fallbackCmd) throw err;
-      logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) failed (${err}), falling back to ${fallbackCmd}`);
+      if (!secondaryCmd || primaryCmd === secondaryCmd) throw err;
+      logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) failed (${err}), trying secondary cmd (${secondaryCmd})`);
       return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
         ...params,
-        cmd: fallbackCmd,
+        cmd: secondaryCmd,
       });
     }
   }

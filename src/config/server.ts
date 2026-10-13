@@ -24,6 +24,7 @@ const ConfigDefault: Config = {
   proxy: false,
   tokens: [],
   playCensored: false,
+  nativeCmd: false,
   providerType: "stalker",
   authType: "mac",
   signature: "",

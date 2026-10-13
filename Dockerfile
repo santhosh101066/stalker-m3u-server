@@ -3,8 +3,8 @@ FROM node:18-alpine
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies
-RUN apk add --no-cache tzdata ffmpeg
+# Install system dependencies & build tools for native modules (sqlite3)
+RUN apk add --no-cache tzdata ffmpeg python3 py3-setuptools make g++
 
 # Set Timezone to IST
 
