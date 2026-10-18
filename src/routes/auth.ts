@@ -9,9 +9,9 @@ import { sendAdminApprovalRequest, sendPasswordResetEmail } from "../utils/email
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
-// Helper to generate 6-character user friendly codes (e.g. AB-CDE)
+// Helper to generate uppercase code with hyphen (e.g. ABC-D12)
 function generateUserCode(): string {
-  const chars = "ABCDEFGHIJKLMNPQRSTUVWXYZ23456789"; // readable chars
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // readable uppercase alphanumeric chars
   let code = "";
   for (let i = 0; i < 6; i++) {
     if (i === 3) code += "-";
@@ -20,9 +20,9 @@ function generateUserCode(): string {
   return code;
 }
 
-// Helper to sanitize code for comparison
+// Helper to sanitize code ensuring uppercase and trimmed, keeping hyphen
 function sanitizeCode(code: string): string {
-  return code.toUpperCase().replace(/[^A-Z2-9]/g, "");
+  return code ? code.trim().toUpperCase() : "";
 }
 
 export const authRoutes: ServerRoute[] = [
@@ -78,7 +78,8 @@ export const authRoutes: ServerRoute[] = [
               preferences: {
                 preferredContentType: "movie",
                 favorites: [],
-                recentChannels: []
+                recentChannels: [],
+                videoFitMode: "contain"
               }
             });
           } else {
@@ -108,7 +109,8 @@ export const authRoutes: ServerRoute[] = [
               preferences: {
                 preferredContentType: "movie",
                 favorites: [],
-                recentChannels: []
+                recentChannels: [],
+                videoFitMode: "contain"
               }
             });
             // Send SMTP approval email to admin
@@ -193,7 +195,8 @@ export const authRoutes: ServerRoute[] = [
               preferences: {
                 preferredContentType: "movie",
                 favorites: [],
-                recentChannels: []
+                recentChannels: [],
+                videoFitMode: "contain"
               }
             });
           } else if (adminUser.role !== "admin" || !adminUser.isActive) {
@@ -314,7 +317,8 @@ export const authRoutes: ServerRoute[] = [
           preferences: {
             preferredContentType: "movie",
             favorites: [],
-            recentChannels: []
+            recentChannels: [],
+            videoFitMode: "contain"
           }
         });
 

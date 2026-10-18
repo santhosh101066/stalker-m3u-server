@@ -7,6 +7,7 @@ interface Device {
   socketId: string;
   name: string;
   type: "receiver" | "controller";
+  clientType?: "desktop" | "mobile" | "tv";
   ip: string;
 }
 
@@ -35,6 +36,7 @@ class SocketService {
           id: string;
           name: string;
           type: "receiver" | "controller";
+          clientType?: "desktop" | "mobile" | "tv";
         }) => {
           for (const [sId, dev] of this.devices.entries()) {
             if (dev.id === data.id) {
@@ -47,6 +49,7 @@ class SocketService {
             socketId: socket.id,
             name: data.name,
             type: data.type,
+            clientType: data.clientType || (data.type === "receiver" ? "tv" : "desktop"),
             ip: socket.handshake.address,
           };
 

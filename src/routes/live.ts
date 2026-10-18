@@ -33,7 +33,9 @@ function verifySignedUrl(resourceId: string, sig: string): boolean {
 
 interface CacheRecord {
   baseUrl: string;
+  variantBaseUrl?: string;
   segments: Map<number, string>;
+  segmentBaseUrls?: Map<number, string>;
   subpath?: string;
 }
 
@@ -123,8 +125,12 @@ async function handleNonProxy(cmd: string, h: ResponseToolkit<ReqRefDefaults>) {
   }
 }
 
-async function handleProxy(cmd: string, play: string | undefined, h: any) {
+async function handleProxy(cmd: string, play: string | undefined, h: any, subpathQuery?: string, request?: any) {
   try {
+    const protocol = request ? ((request.headers["x-forwarded-proto"] as string) || request.server?.info?.protocol || "http") : "http";
+    const host = request ? ((request.headers["x-forwarded-host"] as string) || request.headers["host"] || request.info?.host) : "";
+    const origin = host ? `${protocol}://${host}` : "";
+
     if (!cache.get(cmd)) {
       await populateCache(cmd);
     }
@@ -134,7 +140,8 @@ async function handleProxy(cmd: string, play: string | undefined, h: any) {
     }
 
     const fetchPlaylist = async (url: string, isSubpath: boolean = false) => {
-      const res = await axios.get(url, { validateStatus: () => true });
+      const headers = { "User-Agent": "VLC/3.0.18" };
+      let res = await axios.get(url, { headers, timeout: 8000, validateStatus: () => true });
 
       if (!isSubpath && [301, 302, 403].includes(res.status)) {
         const newMasterUrl = await cmdPlayerV2(cmd);
@@ -149,13 +156,8 @@ async function handleProxy(cmd: string, play: string | undefined, h: any) {
             record.baseUrl = newBaseUrl;
             cache.set(cmd, record as CacheRecord);
           }
-          return await axios.get(newMasterUrl, { validateStatus: () => true });
+          res = await axios.get(newMasterUrl, { headers, timeout: 8000, validateStatus: () => true });
         }
-      }
-      if (res.status < 200 || res.status >= 300 || !res.data) {
-        return h
-          .response({ error: `Upstream Error ${res.status}` })
-          .code(res.status);
       }
       return res;
     };
@@ -163,8 +165,9 @@ async function handleProxy(cmd: string, play: string | undefined, h: any) {
     let targetUrl: string;
     let isSubpathRequest = false;
 
-    if (play === "1" && record.subpath) {
-      targetUrl = new URL(record.subpath, record.baseUrl).href;
+    const effectiveSubpath = subpathQuery || (play === "1" ? record.subpath : undefined);
+    if (effectiveSubpath) {
+      targetUrl = new URL(effectiveSubpath, record.baseUrl).href;
       isSubpathRequest = true;
     } else {
       const masterUrl = await cmdPlayerV2(cmd);
@@ -173,10 +176,10 @@ async function handleProxy(cmd: string, play: string | undefined, h: any) {
     }
 
     let res = await fetchPlaylist(targetUrl, isSubpathRequest);
-    if ((res as any).isBoom) return res;
+    if ((res as any).isBoom || !(res as any).data) return res;
 
     // If initial fetch fails or is unauthorized, refresh master URL once
-    if (!res.data || res.status === 403 || res.status >= 400) {
+    if (res.status === 403 || res.status >= 400) {
       const newMasterUrl = await cmdPlayerV2(cmd);
       if (!newMasterUrl) return h.response({ error: "Stream Not Found" }).code(404);
 
@@ -200,6 +203,7 @@ async function handleProxy(cmd: string, play: string | undefined, h: any) {
       if (sub) {
         targetUrl = new URL(sub, newBaseUrl).href;
         res = await fetchPlaylist(targetUrl, true);
+        if ((res as any).isBoom || !(res as any).data) return res;
       } else {
         res = refreshedRes;
       }
@@ -207,38 +211,71 @@ async function handleProxy(cmd: string, play: string | undefined, h: any) {
     }
 
     const playlistText = typeof res.data === "string" ? res.data : "";
+    if (!playlistText.trim().startsWith("#EXTM3U") && !playlistText.includes("#EXTINF") && !playlistText.includes("#EXT-X-STREAM-INF")) {
+      logger.error(`[live.m3u8] Upstream returned non-playlist body for cmd="${cmd}": ${playlistText.slice(0, 150)}`);
+      return h.response({ error: "Upstream returned non-playlist content" }).code(502);
+    }
+
     const seqMatch = playlistText.match(sequenceRegex);
     let currentSeq = seqMatch ? parseInt(seqMatch[1], 10) : 0;
 
-    const lines = playlistText.split("\n");
-    const hasSubplaylist = lines.some((l: string) => l.trim().includes(".m3u8") && !l.trim().startsWith("#"));
+    const currentBaseUrl = isSubpathRequest ? targetUrl.substring(0, targetUrl.lastIndexOf("/") + 1) : record.baseUrl;
+    if (!record.segmentBaseUrls) {
+      record.segmentBaseUrls = new Map();
+    }
 
+    const lines = playlistText.split("\n");
     const modifiedLines = lines.map((line: string) => {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("#") || trimmed === "") return line;
+      let currentLine = line;
+
+      // Rewrite URI="..." attributes (e.g., #EXT-X-MEDIA:TYPE=SUBTITLES,URI="tracks-t1/mono.m3u8")
+      if (currentLine.includes('URI="')) {
+        currentLine = currentLine.replace(/URI="([^"]+)"/g, (_, uriValue) => {
+          if (uriValue.includes(".m3u8")) {
+            return `URI="${origin}/live.m3u8?cmd=${encodeURIComponent(cmd)}&play=1&subpath=${encodeURIComponent(uriValue)}"`;
+          }
+          return `URI="${uriValue}"`;
+        });
+      }
+
+      const trimmed = currentLine.trim();
+      if (trimmed.startsWith("#") || trimmed === "") return currentLine;
 
       if (trimmed.includes(".m3u8")) {
         record.subpath = trimmed;
         cache.set(cmd, record as CacheRecord);
-        return `/live.m3u8?cmd=${encodeURIComponent(cmd)}&play=1`;
+        return `${origin}/live.m3u8?cmd=${encodeURIComponent(cmd)}&play=1&subpath=${encodeURIComponent(trimmed)}`;
       }
 
       const resourceId = `${cmd}<_>${currentSeq}`;
       record.segments.set(currentSeq, trimmed);
+      record.segmentBaseUrls!.set(currentSeq, currentBaseUrl);
       currentSeq++;
 
-      return generateSignedUrl(resourceId);
+      return `${origin}${generateSignedUrl(resourceId)}`;
     });
 
+    if (modifiedLines.length > 0 && !modifiedLines[0].trim().startsWith("#EXTM3U")) {
+      modifiedLines.unshift("#EXTM3U");
+    }
+
     cache.set(cmd, record as CacheRecord);
-    return h.response(modifiedLines.join("\n")).type("application/vnd.apple.mpegurl");
+    return h
+      .response(modifiedLines.join("\n"))
+      .type("application/x-mpegurl")
+      .header("Content-Type", "application/x-mpegurl; charset=utf-8")
+      .header("Access-Control-Allow-Origin", "*")
+      .header("Access-Control-Allow-Headers", "*");
   } catch (error: any) {
     const message = error.message || String(error);
-    logger.error(`[live.m3u8] Error generating live stream for cmd="${cmd}": ${message}`, {
-      stack: (error as Error)?.stack,
-      cmd,
-      play,
-    });
+    logger.error(
+      {
+        stack: (error as Error)?.stack,
+        cmd,
+        play,
+      },
+      `[live.m3u8] Error generating live stream for cmd="${cmd}": ${message}`
+    );
 
     if (axios.isAxiosError(error) && error.response) {
       return h
@@ -259,13 +296,14 @@ export const liveRoutes: ServerRoute[] = [
     method: "GET",
     path: "/live.m3u8",
     handler: async (request, h) => {
-      const { cmd, play, id, start_time, end_time, proxy: proxyParam } = request.query as {
+      const { cmd, play, id, start_time, end_time, proxy: proxyParam, subpath } = request.query as {
         cmd?: string;
         play?: string;
         id?: string;
         start_time?: string;
         end_time?: string;
         proxy?: string;
+        subpath?: string;
       };
       if (!cmd) return h.response({ error: "Missing cmd parameter" }).code(400);
 
@@ -349,7 +387,7 @@ export const liveRoutes: ServerRoute[] = [
       }
 
       const useProxy = initialConfig.proxy && proxyParam !== "0";
-      if (useProxy) return handleProxy(cmd, play, h);
+      if (useProxy) return handleProxy(cmd, play, h, subpath, request);
       return handleNonProxy(cmd, h);
     },
   },
@@ -436,7 +474,8 @@ export const liveRoutes: ServerRoute[] = [
         const segmentPath = record.segments.get(seqId);
         if (!segmentPath) return h.response("Segment path invalid").code(404);
 
-        const segmentUrl = new URL(segmentPath, record.baseUrl).href;
+        const effectiveSegmentBaseUrl = record.segmentBaseUrls?.get(seqId) || record.variantBaseUrl || record.baseUrl;
+        const segmentUrl = new URL(segmentPath, effectiveSegmentBaseUrl).href;
 
         try {
           return await new Promise((resolve, reject) => {
@@ -446,7 +485,10 @@ export const liveRoutes: ServerRoute[] = [
 
             const agent = isHttps ? httpsAgent : httpAgent;
 
-            const headers: Record<string, string> = {};
+            const headers: Record<string, string> = {
+              "User-Agent": "VLC/3.0.18",
+              Referer: segmentUrl,
+            };
 
             ["range", "accept", "accept-encoding"].forEach((header) => {
               if (request.headers[header]) {

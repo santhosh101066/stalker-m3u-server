@@ -10,12 +10,12 @@ import { User } from "../models/User";
 import { DeviceCode } from "../models/DeviceCode";
 import { UserProgress } from "../models/UserProgress";
 import { ContentCache } from "../models/ContentCache"; 
+import { ErrorReport } from "../models/ErrorReport";
 
 export const sequelize = new Sequelize({
   dialect: "sqlite",
   storage: process.env.DATABASE_PATH || path.join(process.cwd(), "database.sqlite"),
-  // 2. Added ContentCache into the Sequelize models array
-  models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ContentCache],
+  models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ContentCache, ErrorReport],
   logging: false,
 });
 

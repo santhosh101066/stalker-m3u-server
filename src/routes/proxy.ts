@@ -3,6 +3,7 @@ import { httpClient } from "@/utils/httpClient";
 import http from "http";
 import https, { RequestOptions } from "https";
 import { initialConfig } from "@/config/server";
+import { logger } from "@/utils/logger";
 
 function assertHttpUrl(raw: string) {
   const u = new URL(raw);
@@ -127,6 +128,7 @@ export const proxy: ServerRoute[] = [
           : undefined;
 
         const playlistUrl = assertHttpUrl(decodedUrl).href;
+        logger.info(`[SmartProxy] Proxying URL: ${playlistUrl} (ref: ${referer || "none"})`);
 
         const u = new URL(playlistUrl);
         const pathLower = u.pathname.toLowerCase();
@@ -153,12 +155,13 @@ export const proxy: ServerRoute[] = [
         }
 
         const headers: Record<string, string> = {
-          "User-Agent": "VLC/3.0.16 LibVLC/3.0.16",
+          "User-Agent": "VLC/3.0.18",
+          Accept: "*/*",
         };
         if (referer) headers["Referer"] = referer;
 
         try {
-          const headRes = await httpClient.head(playlistUrl, { headers });
+          const headRes = await httpClient.head(playlistUrl, { headers, timeout: 5000 });
           const contentType = headRes.headers["content-type"] || "";
 
           if (
@@ -170,10 +173,9 @@ export const proxy: ServerRoute[] = [
             );
             return await handleProxyStream(request, h, playlistUrl, referer);
           }
-        } catch (headErr) {
-          console.warn(
-            "[SmartProxy] HEAD request failed, falling back to GET",
-            headErr,
+        } catch (headErr: any) {
+          logger.warn(
+            `[SmartProxy] HEAD check skipped for ${playlistUrl}: ${headErr?.message || headErr}`,
           );
         }
 
@@ -196,8 +198,39 @@ export const proxy: ServerRoute[] = [
               await new Promise((r) => setTimeout(r, 500));
               continue;
             }
+            if (resp && resp.status === 403 && attempt === 0) {
+              console.warn(
+                `[SmartProxy] 403 Forbidden for ${playlistUrl} with Referer=${referer || "none"}. Retrying with direct headers...`
+              );
+              // Retry with basic VLC User-Agent and no Referer
+              resp = await httpClient.get<string>(playlistUrl, {
+                responseType: "text",
+                headers: { "User-Agent": "VLC/3.0.18" },
+                timeout: 15000,
+              });
+              if (resp && resp.status >= 200 && resp.status < 300) {
+                break;
+              }
+            }
           } catch (err: any) {
             lastErr = err;
+            if (err?.response?.status === 403 && attempt === 0) {
+              console.warn(
+                `[SmartProxy] Upstream 403 on ${playlistUrl}. Retrying without referer...`
+              );
+              try {
+                resp = await httpClient.get<string>(playlistUrl, {
+                  responseType: "text",
+                  headers: { "User-Agent": "VLC/3.0.18" },
+                  timeout: 15000,
+                });
+                if (resp && resp.status >= 200 && resp.status < 300) {
+                  break;
+                }
+              } catch (retryErr: any) {
+                lastErr = retryErr;
+              }
+            }
             if (attempt < 2) {
               console.warn(
                 `[SmartProxy] Attempt ${attempt + 1} failed (${err.message}), retrying in 500ms...`
@@ -209,24 +242,35 @@ export const proxy: ServerRoute[] = [
 
         if (!resp || resp.status < 200 || resp.status >= 300) {
           const status = resp?.status || lastErr?.response?.status || 500;
+          console.error(`[SmartProxy] Failed fetching ${playlistUrl}: status=${status}`, lastErr?.message || "");
           return h
             .response({ error: "Failed to fetch stream" })
             .code(status);
         }
 
-        const body = resp.data || "";
+        let body = resp.data || "";
 
         const finalUrl = resp.request?.res?.responseUrl || playlistUrl;
 
-        if (!body.startsWith("#EXTM3U")) {
-          return h.response(body).type("text/plain");
+        if (!body.trim().startsWith("#EXTM3U")) {
+          if (body.includes("#EXTINF") || body.includes("#EXT-X-STREAM-INF")) {
+            // Missing opening tag, prepend #EXTM3U
+            body = "#EXTM3U\n" + body;
+          } else {
+            console.warn(`[/proxy] Upstream response missing #EXTM3U header for ${playlistUrl}`);
+            return h.response({ error: "Invalid playlist: missing #EXTM3U" }).code(502);
+          }
         }
+
+        const protocol = (request.headers["x-forwarded-proto"] as string) || request.server.info.protocol || "http";
+        const host = (request.headers["x-forwarded-host"] as string) || request.headers["host"] || request.info.host;
+        const origin = `${protocol}://${host}`;
 
         const urlRegex = /(URI="([^"]+)")|((^[^#\n\r].*)$)/gm;
 
         const rewritten = body.replace(
           urlRegex,
-          (match, uriAttribute, uriValue, segmentUrl) => {
+          (match: string, uriAttribute?: string, uriValue?: string, segmentUrl?: string) => {
             const urlToRewrite = uriValue || segmentUrl;
             if (!urlToRewrite) return match;
 
@@ -243,9 +287,9 @@ export const proxy: ServerRoute[] = [
               urlToRewrite.includes(".m3u8?")
             ) {
               proxiedUrl =
-                `/api/proxy?url=${b64url}` + (b64ref ? `&ref=${b64ref}` : "");
+                `${origin}/api/proxy?url=${b64url}` + (b64ref ? `&ref=${b64ref}` : "");
             } else {
-              proxiedUrl = getProxiedUrl(absolute, referer);
+              proxiedUrl = `${origin}${getProxiedUrl(absolute, referer)}`;
             }
 
             if (uriValue) {
@@ -258,7 +302,10 @@ export const proxy: ServerRoute[] = [
 
         return h
           .response(rewritten)
-          .type("application/vnd.apple.mpegurl")
+          .type("application/x-mpegurl")
+          .header("Content-Type", "application/x-mpegurl; charset=utf-8")
+          .header("Access-Control-Allow-Origin", "*")
+          .header("Access-Control-Allow-Headers", "*")
           .header("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate")
           .header("Pragma", "no-cache")
           .header("Expires", "0");

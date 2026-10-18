@@ -2,6 +2,7 @@ import { ServerRoute } from "@hapi/hapi";
 import { User } from "../models/User";
 import { UserProgress } from "../models/UserProgress";
 import { ConfigProfile } from "../models/ConfigProfile";
+import { ErrorReport } from "../models/ErrorReport";
 import { authCheck } from "../utils/jwt";
 import { sequelize } from "../db";
 import { Op, Sequelize } from "sequelize";
@@ -306,19 +307,34 @@ export const userRoutes: ServerRoute[] = [
         }
 
         const payload = (request.payload || {}) as any;
-        const {
-          errorTitle,
-          errorMessage,
-          userComments,
-          mediaInfo,
-          deviceInfo,
-        } = payload;
+        const { errorTitle, errorMessage, userComments, mediaInfo, deviceInfo } = payload;
+        const finalErrorTitle = errorTitle || "User Playback Error";
+        const finalErrorMessage = errorMessage || "No error message provided";
+        const finalComments = userComments || "";
+
+        // Persist to database so it shows up in Admin dashboard
+        const createdReport = await ErrorReport.create({
+          userId: userDetails?.id,
+          userEmail: userDetails?.email,
+          userName: userDetails?.name,
+          errorTitle: finalErrorTitle,
+          errorMessage: finalErrorMessage,
+          userComments: finalComments,
+          mediaInfo: mediaInfo || {},
+          deviceInfo: {
+            userAgent: request.headers["user-agent"] || deviceInfo?.userAgent || "Unknown",
+            platform: deviceInfo?.platform || "Web",
+            isTizen: !!deviceInfo?.isTizen,
+            appUrl: deviceInfo?.appUrl || request.info?.referrer || "",
+          },
+          status: "open",
+        });
 
         const sent = await sendErrorReportEmail({
           user: userDetails,
-          errorTitle: errorTitle || "User Playback Error",
-          errorMessage: errorMessage || "No error message provided",
-          userComments: userComments || "",
+          errorTitle: finalErrorTitle,
+          errorMessage: finalErrorMessage,
+          userComments: finalComments,
           mediaInfo: mediaInfo || {},
           deviceInfo: {
             userAgent: request.headers["user-agent"] || deviceInfo?.userAgent || "Unknown",
@@ -330,10 +346,11 @@ export const userRoutes: ServerRoute[] = [
 
         return {
           success: true,
+          reportId: createdReport.id,
           emailSent: sent,
           message: sent
             ? "Error report sent to admin successfully."
-            : "Report logged (SMTP not configured).",
+            : "Report logged in database.",
         };
       } catch (error: any) {
         console.error("Error submitting error report:", error);

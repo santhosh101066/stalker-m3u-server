@@ -911,11 +911,38 @@ export class StalkerAPI implements IProvider {
         date: date,
       });
     }
-    return this.makeRequest<ArrayData<EPG_List>>(this.getPhpUrl(), {
-      type: "epg",
-      action: "get_all_program_for_ch",
-      ch_id: channelId,
-    });
+
+    try {
+      const res: any = await this.makeRequest<any>(this.getPhpUrl(), {
+        type: "epg",
+        action: "get_all_program_for_ch",
+        ch_id: channelId,
+      });
+
+      const list = res?.js?.data || res?.js || res?.data || [];
+      if (Array.isArray(list) && list.length > 0) {
+        return { js: list };
+      }
+    } catch (err) {
+      logger.debug(`[StalkerAPI] get_all_program_for_ch failed for ${channelId}: ${err}`);
+    }
+
+    // Fallback: get_short_epg
+    try {
+      const shortRes: any = await this.makeRequest<any>(this.getPhpUrl(), {
+        type: "itv",
+        action: "get_short_epg",
+        ch_id: channelId,
+      });
+      const shortList = shortRes?.js?.data || shortRes?.js || shortRes?.data || [];
+      if (Array.isArray(shortList)) {
+        return { js: shortList };
+      }
+    } catch (shortErr) {
+      logger.debug(`[StalkerAPI] get_short_epg failed for ${channelId}: ${shortErr}`);
+    }
+
+    return { js: [] };
   }
 
   async addToken(token: string) {

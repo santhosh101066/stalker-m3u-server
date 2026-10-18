@@ -554,6 +554,94 @@ export async function sendErrorReportEmail(report: ErrorReportData): Promise<boo
   }
 }
 
+export interface IssueResolvedData {
+  userEmail: string;
+  userName?: string;
+  errorTitle?: string;
+  mediaTitle?: string;
+  resolutionNotes?: string;
+}
+
+export async function sendIssueResolvedEmail(data: IssueResolvedData): Promise<boolean> {
+  const host = process.env.SMTP_HOST;
+  const port = Number(process.env.SMTP_PORT || 587);
+  const user = process.env.SMTP_USER;
+  const pass = process.env.SMTP_PASS;
+  const from = process.env.SMTP_FROM || `"Stalker Portal Support" <${user}>`;
+
+  if (!host || !user || !pass) {
+    console.warn("SMTP Warning: Mail server host/user/pass is not configured. Resolution email skipped.");
+    return false;
+  }
+
+  const transporter = nodemailer.createTransport({
+    host,
+    port,
+    secure: port === 465,
+    auth: {
+      user,
+      pass,
+    },
+  });
+
+  const mediaTitle = data.mediaTitle || "Reported Media";
+  const userGreeting = data.userName ? `Hello ${data.userName},` : "Hello,";
+
+  const mailOptions = {
+    from,
+    to: data.userEmail,
+    subject: `✅ Issue Resolved: ${data.errorTitle || 'Playback Issue'} - ${mediaTitle}`,
+    text: `${userGreeting}\n\n` +
+      `Great news! The issue you reported regarding "${mediaTitle}" has been resolved by our team.\n\n` +
+      (data.resolutionNotes ? `Resolution Notes: ${data.resolutionNotes}\n\n` : '') +
+      `You can now resume streaming. Thank you for reporting this issue and helping us improve our service!\n\n` +
+      `Best regards,\nStalker Portal Support`,
+    html: `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 24px; color: #1e293b; max-width: 600px; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; margin: 0 auto;">
+        <div style="display: flex; align-items: center; border-bottom: 2px solid #dcfce7; padding-bottom: 16px; margin-bottom: 20px;">
+          <h2 style="color: #16a34a; margin: 0; font-size: 20px;">✅ Issue Resolved!</h2>
+        </div>
+
+        <p style="font-size: 15px; line-height: 1.5; color: #334155;">
+          ${escapeHtml(userGreeting)}
+        </p>
+
+        <p style="font-size: 15px; line-height: 1.5; color: #334155;">
+          Great news! The issue you previously reported regarding <strong>${escapeHtml(mediaTitle)}</strong> has been investigated and marked as <strong>resolved</strong>.
+        </p>
+
+        ${data.resolutionNotes ? `
+          <div style="background-color: #f0fdf4; border-left: 4px solid #22c55e; padding: 14px 18px; border-radius: 6px; margin: 20px 0;">
+            <div style="font-size: 12px; font-weight: bold; text-transform: uppercase; color: #15803d; margin-bottom: 4px;">Admin Resolution Notes:</div>
+            <div style="font-size: 14px; color: #166534; white-space: pre-wrap;">${escapeHtml(data.resolutionNotes)}</div>
+          </div>
+        ` : ''}
+
+        <p style="font-size: 15px; line-height: 1.5; color: #334155; margin-top: 20px;">
+          You can now return to the app and enjoy your stream without issues. If you still encounter problems, please feel free to submit another report.
+        </p>
+
+        <p style="font-size: 15px; line-height: 1.5; color: #334155; margin-top: 24px;">
+          Thank you for helping us keep the streams running smoothly!
+        </p>
+
+        <p style="font-size: 13px; color: #94a3b8; margin-top: 32px; text-align: center; border-top: 1px solid #f1f5f9; padding-top: 16px;">
+          Stalker Portal Team • Automated Notification
+        </p>
+      </div>
+    `,
+  };
+
+  try {
+    await transporter.sendMail(mailOptions);
+    console.log(`Resolution email sent successfully to ${data.userEmail}`);
+    return true;
+  } catch (error) {
+    console.error(`Failed to send resolution email to ${data.userEmail}:`, error);
+    return false;
+  }
+}
+
 function escapeHtml(text: string): string {
   if (!text) return "";
   return String(text)

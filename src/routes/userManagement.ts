@@ -1,8 +1,9 @@
 import { ServerRoute } from "@hapi/hapi";
 import { User } from "../models/User";
+import { ErrorReport } from "../models/ErrorReport";
 import { authCheck } from "../utils/jwt";
 import { hashPassword } from "../utils/password";
-import { sendUserApprovedEmail, sendUserInvitationEmail } from "@/utils/email";
+import { sendUserApprovedEmail, sendUserInvitationEmail, sendIssueResolvedEmail } from "@/utils/email";
 
 export const userManagementRoutes: ServerRoute[] = [
   {
@@ -66,6 +67,7 @@ export const userManagementRoutes: ServerRoute[] = [
             preferredContentType: "movie",
             favorites: [],
             recentChannels: [],
+            videoFitMode: "contain",
             allowAdult: allowAdult !== undefined ? !!allowAdult : false,
           },
           ...passwordFields
@@ -229,6 +231,102 @@ export const userManagementRoutes: ServerRoute[] = [
         return { success: true, message: `Invitation sent to ${user.email}` };
       } catch (error) {
         console.error("Error sending invitation:", error);
+        return h.response({ error: "Internal Server Error" }).code(500);
+      }
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/admin/error-reports",
+    handler: async (request, h) => {
+      const userPayload = authCheck(request);
+      if (!userPayload || userPayload.role !== "admin") {
+        return h.response({ error: "Forbidden" }).code(403);
+      }
+
+      try {
+        const reports = await ErrorReport.findAll({
+          order: [["createdAt", "DESC"]],
+          limit: 100,
+        });
+        return reports;
+      } catch (error) {
+        console.error("Error listing error reports:", error);
+        return h.response({ error: "Internal Server Error" }).code(500);
+      }
+    },
+  },
+  {
+    method: "PATCH",
+    path: "/api/admin/error-reports/{id}",
+    handler: async (request, h) => {
+      const userPayload = authCheck(request);
+      if (!userPayload || userPayload.role !== "admin") {
+        return h.response({ error: "Forbidden" }).code(403);
+      }
+
+      try {
+        const id = request.params.id;
+        const report = await ErrorReport.findByPk(id);
+        if (!report) {
+          return h.response({ error: "Report not found" }).code(404);
+        }
+
+        const payload = (request.payload || {}) as any;
+        const { status, resolutionNotes, sendEmail } = payload;
+
+        if (status) report.status = status;
+        if (resolutionNotes !== undefined) report.resolutionNotes = resolutionNotes;
+        if (status === "resolved") report.resolvedAt = new Date();
+
+        await report.save();
+
+        let emailSent = false;
+        // If marked as resolved and sendEmail flag is true (or user has email), notify user
+        if (status === "resolved" && sendEmail !== false && report.userEmail) {
+          emailSent = await sendIssueResolvedEmail({
+            userEmail: report.userEmail,
+            userName: report.userName,
+            errorTitle: report.errorTitle,
+            mediaTitle: report.mediaInfo?.title,
+            resolutionNotes: report.resolutionNotes,
+          });
+        }
+
+        return {
+          success: true,
+          report,
+          emailSent,
+          message: emailSent
+            ? `Report marked as ${status} and resolution email sent to ${report.userEmail}.`
+            : `Report updated to ${status}.`,
+        };
+      } catch (error) {
+        console.error("Error updating error report:", error);
+        return h.response({ error: "Internal Server Error" }).code(500);
+      }
+    },
+  },
+  {
+    method: "DELETE",
+    path: "/api/admin/error-reports/{id}",
+    handler: async (request, h) => {
+      const userPayload = authCheck(request);
+      if (!userPayload || userPayload.role !== "admin") {
+        return h.response({ error: "Forbidden" }).code(403);
+      }
+
+      try {
+        const id = request.params.id;
+        const report = await ErrorReport.findByPk(id);
+        if (!report) {
+          return h.response({ error: "Report not found" }).code(404);
+        }
+
+        await report.destroy();
+        return { success: true, message: "Report deleted successfully" };
+      } catch (error) {
+        console.error("Error deleting error report:", error);
         return h.response({ error: "Internal Server Error" }).code(500);
       }
     },

@@ -14,7 +14,7 @@ import { ContentCache } from "@/models/ContentCache";
 import { stalkerApi } from "@/utils/stalker";
 import { Readable } from "stream";
 import crypto from "crypto";
-import { getEpgCache } from "@/utils/epg";
+import { getEpgCache, getOrFetchChannelsEpg } from "@/utils/epg";
 import { User } from "@/models/User";
 import { authCheck } from "@/utils/jwt";
 import { getProxiedUrl } from "@/routes/proxy";
@@ -827,9 +827,26 @@ export const stalkerV2: ServerRoute[] = [
     path: "/api/v2/epg",
     handler: async (request, h) => {
       try {
+        const query = request.query as any;
+        const channelIdsParam = query?.channelIds || query?.channelId || query?.channels;
+
+        if (channelIdsParam) {
+          const ids: string[] = Array.isArray(channelIdsParam)
+            ? channelIdsParam.map(String)
+            : String(channelIdsParam)
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+
+          if (ids.length > 0) {
+            const data = await getOrFetchChannelsEpg(ids);
+            return { timestamp: new Date(), data };
+          }
+        }
+
         const cache = await getEpgCache();
         if (cache) return cache;
-        return [];
+        return { timestamp: new Date(), data: {} };
       } catch (err) {
         console.error(err);
         return h
