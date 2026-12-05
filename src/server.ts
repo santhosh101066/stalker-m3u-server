@@ -29,7 +29,9 @@ import { authRoutes } from "./routes/auth";
 import { userRoutes } from "./routes/user";
 import { userManagementRoutes } from "./routes/userManagement";
 import { notificationRoutes } from "./routes/notifications";
+import { aiChatRoutes } from "./routes/aiChat";
 import { socketService } from "./services/SocketService";
+import { catalogSyncService } from "./services/CatalogSyncService";
 
 import { initDB } from "./db";
 import { migrateToProfiles, loadActiveProfileFromDB } from "./config/server";
@@ -90,10 +92,22 @@ const init = async () => {
   server.route(userRoutes);
   server.route(userManagementRoutes);
   server.route(notificationRoutes);
+  server.route(aiChatRoutes);
 
   // Global Auth Interceptor for Hapi endpoints
   server.ext("onPreHandler", (request, h) => {
     const path = request.path;
+
+    if (
+      path.startsWith("/api/v2/media") ||
+      path.startsWith("/api/v2/genres") ||
+      path.startsWith("/api/live") ||
+      path.startsWith("/live/") ||
+      path.startsWith("/movie/") ||
+      path.startsWith("/series/")
+    ) {
+      catalogSyncService.markUserTraffic();
+    }
     
     // Skip auth for static pages, media streams, image proxies, video stream proxies, and authorization endpoints
     if (

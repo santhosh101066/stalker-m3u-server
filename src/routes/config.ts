@@ -14,6 +14,8 @@ import { Channel } from "@/models/Channel";
 import { Genre } from "@/models/Genre";
 import { EpgCache } from "@/models/EpgCache";
 import { ContentCache } from "@/models/ContentCache";
+import { CatalogItem } from "@/models/CatalogItem";
+import { CatalogEpisode } from "@/models/CatalogEpisode";
 
 // Store uploads in the same persistent volume as the database so they survive redeployments
 const dataDir = process.env.DATABASE_PATH
@@ -104,15 +106,25 @@ export const configRoutes: ServerRoute[] = [
       try {
         serverManager.getProvider().clearCache();
         const activeProfile = await ConfigProfile.findOne({ where: { isActive: true } });
-        if (activeProfile) {
-          const profileId = activeProfile.id;
-          await Channel.destroy({ where: { profileId } });
-          await Genre.destroy({ where: { profileId } });
-          await EpgCache.destroy({ where: { profileId } });
-          await ContentCache.destroy({ where: { profileId } }); // Manual purge removes persistent entries instantly!
-          console.log(`Cleared cached database and video content records for profile: ${activeProfile.name}`);
-        }
-        return { success: true, message: "Cache cleared successfully." };
+        const profileId = activeProfile?.id ?? 0;
+        const [channels, genres, epg, contentCache, catalogItems, catalogEpisodes] =
+          await Promise.all([
+            Channel.destroy({ where: { profileId } }),
+            Genre.destroy({ where: { profileId } }),
+            EpgCache.destroy({ where: { profileId } }),
+            ContentCache.destroy({ where: { profileId } }),
+            CatalogItem.destroy({ where: { profileId } }),
+            CatalogEpisode.destroy({ where: { profileId } }),
+          ]);
+        await SystemConfig.destroy({ where: { key: `catalog_backfill_${profileId}` } });
+        console.log(
+          `Cleared cache for profile ${activeProfile?.name || profileId}: channels=${channels}, genres=${genres}, epg=${epg}, content=${contentCache}, catalog=${catalogItems}, episodes=${catalogEpisodes}`
+        );
+        return {
+          success: true,
+          message: "Cache cleared successfully.",
+          cleared: { channels, genres, epg, contentCache, catalogItems, catalogEpisodes },
+        };
       } catch (error: any) {
         console.error("Error clearing cache:", error);
         return h.response({ success: false, error: error.message }).code(500);

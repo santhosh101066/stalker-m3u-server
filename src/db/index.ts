@@ -20,11 +20,19 @@ export const sequelize = new Sequelize({
   storage: process.env.DATABASE_PATH || path.join(process.cwd(), "database.sqlite"),
   models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ContentCache, ErrorReport, CatalogItem, CatalogEpisode, Notification],
   logging: false,
+  pool: {
+    max: 5,
+    min: 0,
+    acquire: 30000,
+    idle: 10000,
+  },
 });
 
 export async function initDB() {
   try {
     await sequelize.authenticate();
+    await sequelize.query("PRAGMA journal_mode = WAL;");
+    await sequelize.query("PRAGMA busy_timeout = 10000;");
     console.log("Database connection has been established successfully.");
 
     // Migrate content_cache: drop old table if it has the wrong PK (auto-increment id instead of cacheKey)
@@ -86,6 +94,12 @@ export async function initDB() {
     try {
       await sequelize.query("ALTER TABLE `users` ADD COLUMN `resetTokenExpires` DATETIME;");
       console.log("Migration: Added resetTokenExpires column to users table.");
+    } catch {
+      // Ignore if the column already exists
+    }
+    try {
+      await sequelize.query("ALTER TABLE `notifications` ADD COLUMN `dismissedBy` JSON DEFAULT '[]';");
+      console.log("Migration: Added dismissedBy column to notifications table.");
     } catch {
       // Ignore if the column already exists
     }

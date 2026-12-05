@@ -35,6 +35,8 @@ export class User extends Model {
         lastSelectedCategoryTitle?: Record<string, string>;
         groups?: string[];
         allowAdult?: boolean;
+        preferredLanguage?: string;
+        pinnedCategoryTitles?: string[];
     };
 
     @Column(DataType.STRING)

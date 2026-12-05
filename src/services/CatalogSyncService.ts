@@ -2,6 +2,7 @@ import { Op } from "sequelize";
 import { CatalogItem } from "@/models/CatalogItem";
 import { CatalogEpisode } from "@/models/CatalogEpisode";
 import { ConfigProfile } from "@/models/ConfigProfile";
+import { SystemConfig } from "@/models/SystemConfig";
 import { UserProgress } from "@/models/UserProgress";
 import { serverManager } from "@/serverManager";
 import { notificationService } from "@/services/NotificationService";
@@ -9,57 +10,114 @@ import { logger } from "@/utils/logger";
 
 const PAGE_DELAY_MS = 350;
 const MAX_INCREMENTAL_PAGES = 10;
-const MAX_FULL_PAGES_PER_TYPE = 250;
+const BACKFILL_PAGES_PER_RUN = 15;
+const MAX_FULL_PAGES_PER_TYPE = 1000;
+
+export interface CatalogBackfillState {
+  moviePage: number;
+  seriesPage: number;
+  movieDone: boolean;
+  seriesDone: boolean;
+}
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseAddedOrder(item: any, fallbackOrder: number): number {
+function parseAddedOrder(item: any, page: number, idx: number): number {
+  const tieBreaker = Math.max(0, 99 - Math.min(idx, 99));
   if (item.added) {
-    const ts = Date.parse(item.added);
-    if (!Number.isNaN(ts)) return Math.floor(ts / 1000);
     const num = Number(item.added);
-    if (!Number.isNaN(num) && num > 0) return num;
+    if (!Number.isNaN(num) && num > 1_000_000_000) {
+      return Math.floor(num) * 100 + tieBreaker;
+    }
+    const ts = Date.parse(item.added);
+    if (!Number.isNaN(ts) && ts > 0) {
+      return Math.floor(ts / 1000) * 100 + tieBreaker;
+    }
   }
-  const idNum = Number(item.id);
-  if (!Number.isNaN(idNum) && idNum > 0) return idNum;
-  return fallbackOrder;
+  // Keep fallback on the same epoch scale so items without `added` preserve portal (page, idx) order
+  const nowSec = Math.floor(Date.now() / 1000);
+  return (nowSec - ((page - 1) * 20 + idx)) * 100 + tieBreaker;
 }
 
 class CatalogSyncService {
   private isSyncing = false;
   private lastSyncedAt: Date | null = null;
   private lastError: string | null = null;
+  private lastUserTrafficMs = 0;
+  private progress = {
+    phase: null as "movie" | "series" | "episodes" | null,
+    mode: null as "incremental" | "full" | null,
+    currentPage: 0,
+    totalPages: 0,
+    pagesSyncedThisRun: 0,
+    newItemsThisRun: 0,
+    percent: 0,
+  };
+
+  public markUserTraffic() {
+    this.lastUserTrafficMs = Date.now();
+  }
+
+  public isUserIdle(thresholdMs = 20_000): boolean {
+    return Date.now() - this.lastUserTrafficMs > thresholdMs;
+  }
 
   public async getActiveProfileId(): Promise<number> {
     const active = await ConfigProfile.findOne({ where: { isActive: true } });
     return active?.id ?? 0;
   }
 
+  public async getBackfillState(profileId: number): Promise<CatalogBackfillState> {
+    const key = `catalog_backfill_${profileId}`;
+    const row = await SystemConfig.findByPk(key);
+    const val = row?.value && typeof row.value === "object" ? row.value : {};
+    return {
+      moviePage: Math.max(1, Number(val.moviePage) || 1),
+      seriesPage: Math.max(1, Number(val.seriesPage) || 1),
+      movieDone: Boolean(val.movieDone),
+      seriesDone: Boolean(val.seriesDone),
+    };
+  }
+
+  private async saveBackfillState(
+    profileId: number,
+    state: CatalogBackfillState
+  ): Promise<void> {
+    const key = `catalog_backfill_${profileId}`;
+    await SystemConfig.upsert({ key, value: state });
+  }
+
   public async getStatus(profileId?: number) {
     const pid = profileId ?? (await this.getActiveProfileId());
-    const [movies, series, episodes] = await Promise.all([
+    const [movies, series, episodes, backfill] = await Promise.all([
       CatalogItem.count({ where: { profileId: pid, mediaType: "movie" } }),
       CatalogItem.count({ where: { profileId: pid, mediaType: "series" } }),
       CatalogEpisode.count({ where: { profileId: pid } }),
+      this.getBackfillState(pid),
     ]);
     return {
       isSyncing: this.isSyncing,
       lastSyncedAt: this.lastSyncedAt,
       lastError: this.lastError,
       counts: { movies, series, episodes },
+      backfill,
+      progress: this.progress,
     };
   }
 
-  public async upsertCatalogItems(
+  public async upsertCatalogItemsDetailed(
     profileId: number,
     mediaType: "movie" | "series",
     items: any[],
     page = 1,
-    totalItems = 0
-  ): Promise<number> {
-    if (!items || items.length === 0) return 0;
+    _totalItems = 0,
+    fallbackCategoryId?: string
+  ): Promise<{ newMovies: number; newSeries: number; totalNew: number }> {
+    if (!items || items.length === 0) {
+      return { newMovies: 0, newSeries: 0, totalNew: 0 };
+    }
 
     const externalIds = items.map((i) => String(i.id)).filter(Boolean);
     const existing = await CatalogItem.findAll({
@@ -72,33 +130,68 @@ class CatalogSyncService {
     });
     const existingSet = new Set(existing.map((e) => e.externalId));
 
-    let newCount = 0;
-    const baseFallback = Math.max(1, (totalItems || 100000) - (page - 1) * 14);
+    let newMovies = 0;
+    let newSeries = 0;
 
-    for (let idx = 0; idx < items.length; idx++) {
-      const item = items[idx];
-      if (!item?.id) continue;
-      const extId = String(item.id);
-      if (!existingSet.has(extId)) newCount++;
+    await CatalogItem.sequelize!.transaction(async (transaction) => {
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        if (!item?.id) continue;
+        const extId = String(item.id);
+        const isSeriesItem =
+          mediaType === "series" ||
+          item.is_series == 1 ||
+          item.is_series === "1" ||
+          item.is_series === true ||
+          (Array.isArray(item.series) && item.series.length > 0);
+        if (!existingSet.has(extId)) {
+          if (isSeriesItem) newSeries++;
+          else newMovies++;
+        }
 
-      const categoryId = String(item.category_id ?? item.cat_id ?? "*");
-      const title = String(item.name || item.title || "").trim();
-      const addedOrder = parseAddedOrder(item, baseFallback - idx);
-      const isAdult = item.censored == 1 || String(item.censored) === "1";
+        const categoryId = String(
+          item.category_id ?? item.cat_id ?? fallbackCategoryId ?? "*"
+        );
+        const title = String(item.name || item.title || "").trim();
+        const addedOrder = parseAddedOrder(item, page, idx);
+        const isAdult = item.censored == 1 || String(item.censored) === "1";
 
-      await CatalogItem.upsert({
-        profileId,
-        mediaType,
-        externalId: extId,
-        categoryId,
-        title,
-        addedOrder,
-        isAdult,
-        data: item,
-      });
-    }
+        await CatalogItem.upsert(
+          {
+            profileId,
+            mediaType,
+            externalId: extId,
+            categoryId,
+            title,
+            addedOrder,
+            isAdult,
+            data: item,
+          },
+          { transaction }
+        );
+      }
+    });
 
-    return newCount;
+    return { newMovies, newSeries, totalNew: newMovies + newSeries };
+  }
+
+  public async upsertCatalogItems(
+    profileId: number,
+    mediaType: "movie" | "series",
+    items: any[],
+    page = 1,
+    totalItems = 0,
+    fallbackCategoryId?: string
+  ): Promise<number> {
+    const res = await this.upsertCatalogItemsDetailed(
+      profileId,
+      mediaType,
+      items,
+      page,
+      totalItems,
+      fallbackCategoryId
+    );
+    return res.totalNew;
   }
 
   public async upsertEpisodes(
@@ -136,17 +229,20 @@ class CatalogSyncService {
     mediaType: "movie" | "series",
     mode: "incremental" | "full",
     force = false
-  ): Promise<{ pagesFetched: number; newItems: number }> {
+  ): Promise<{ pagesFetched: number; newItems: number; newMovies: number; newSeries: number }> {
     const provider = serverManager.getProvider();
     let pagesFetched = 0;
     let newItems = 0;
+    let newMovies = 0;
+    let newSeries = 0;
     const maxPages =
       mode === "incremental" ? MAX_INCREMENTAL_PAGES : MAX_FULL_PAGES_PER_TYPE;
 
     logger.info(`[CatalogSync] [${mediaType}] Starting ${mode} sync (profile=${profileId}, maxPages=${maxPages})...`);
+    let consecutiveErrors = 0;
 
     for (let page = 1; page <= maxPages; page++) {
-      if (!force && !provider.isIdle(20_000)) {
+      if (!force && !this.isUserIdle(20_000)) {
         logger.info(
           `[CatalogSync] Pausing ${mediaType} ${mode} sync — server is handling user traffic`
         );
@@ -158,15 +254,30 @@ class CatalogSyncService {
           ? provider.getMovies.bind(provider)
           : provider.getSeries.bind(provider);
 
-      const res = await fetchFn({
-        category: "*",
-        page,
-        movieId: 0,
-        seasonId: 0,
-        episodeId: 0,
-        search: "",
-        sort: "added",
-      });
+      let res: any;
+      try {
+        res = await fetchFn({
+          category: "*",
+          page,
+          movieId: 0,
+          seasonId: 0,
+          episodeId: 0,
+          search: "",
+          sort: "added",
+        });
+        consecutiveErrors = 0;
+      } catch (err: any) {
+        consecutiveErrors++;
+        logger.warn(
+          `[CatalogSync] [${mediaType}] Page ${page} fetch failed (${consecutiveErrors}/3): ${err?.message || err}`
+        );
+        if (consecutiveErrors >= 3) {
+          logger.warn(`[CatalogSync] [${mediaType}] Skipping remaining ${mode} sync due to repeated failures`);
+          break;
+        }
+        await sleep(PAGE_DELAY_MS);
+        continue;
+      }
 
       let list: any[] = res?.js?.data || [];
       const totalItems = Number(res?.js?.total_items || 0);
@@ -183,15 +294,32 @@ class CatalogSyncService {
 
       if (list.length === 0) break;
 
-      const addedOnPage = await this.upsertCatalogItems(
+      const detailed = await this.upsertCatalogItemsDetailed(
         profileId,
         mediaType,
         list,
         page,
         totalItems
       );
+      const addedOnPage = detailed.totalNew;
       pagesFetched++;
       newItems += addedOnPage;
+      newMovies += detailed.newMovies;
+      newSeries += detailed.newSeries;
+
+      const pageSize = Number(res?.js?.max_page_items || 14);
+      const estTotalPages =
+        totalItems > 0 ? Math.max(page, Math.ceil(totalItems / pageSize)) : maxPages;
+      this.progress = {
+        ...this.progress,
+        phase: mediaType,
+        mode,
+        currentPage: page,
+        totalPages: estTotalPages,
+        pagesSyncedThisRun: this.progress.pagesSyncedThisRun + 1,
+        newItemsThisRun: this.progress.newItemsThisRun + addedOnPage,
+        percent: Math.min(100, Math.round((page / Math.max(1, estTotalPages)) * 100)),
+      };
 
       // In incremental mode, stop once we reach already-known items
       if (mode === "incremental" && addedOnPage === 0) {
@@ -201,7 +329,6 @@ class CatalogSyncService {
         break;
       }
 
-      const pageSize = Number(res?.js?.max_page_items || 14);
       if (totalItems > 0 && page * pageSize >= totalItems) {
         break;
       }
@@ -212,7 +339,7 @@ class CatalogSyncService {
     logger.info(
       `[CatalogSync] [${mediaType}] Completed ${mode} sync: pagesFetched=${pagesFetched}, newItems=${newItems}`
     );
-    return { pagesFetched, newItems };
+    return { pagesFetched, newItems, newMovies, newSeries };
   }
 
   public async syncWatchedEpisodes(profileId: number): Promise<number> {
@@ -236,7 +363,7 @@ class CatalogSyncService {
     );
 
     for (const seriesId of seriesIds) {
-      if (!provider.isIdle(15_000)) break;
+      if (!this.isUserIdle(15_000)) break;
       try {
         const seasonsRes = await provider.getSeries({
           category: "*",
@@ -288,6 +415,128 @@ class CatalogSyncService {
     return updatedSeries;
   }
 
+  public async syncBackfillBatch(
+    profileId: number,
+    mediaType: "movie" | "series",
+    startPage: number,
+    batchPages = BACKFILL_PAGES_PER_RUN,
+    force = false
+  ): Promise<{
+    pagesFetched: number;
+    newItems: number;
+    nextPage: number;
+    done: boolean;
+  }> {
+    const provider = serverManager.getProvider();
+    let pagesFetched = 0;
+    let newItems = 0;
+    let currentPage = Math.max(1, startPage);
+    let done = false;
+    const endPage = Math.min(currentPage + batchPages - 1, MAX_FULL_PAGES_PER_TYPE);
+
+    logger.info(
+      `[CatalogSync] [${mediaType}] Starting backfill batch (profile=${profileId}, pages=${currentPage}..${endPage})...`
+    );
+    let consecutiveErrors = 0;
+
+    for (let page = currentPage; page <= endPage; page++) {
+      if (!force && !this.isUserIdle(20_000)) {
+        logger.info(
+          `[CatalogSync] Pausing ${mediaType} backfill at page ${page} — server is handling user traffic`
+        );
+        break;
+      }
+
+      const fetchFn =
+        mediaType === "movie"
+          ? provider.getMovies.bind(provider)
+          : provider.getSeries.bind(provider);
+
+      let res: any;
+      try {
+        res = await fetchFn({
+          category: "*",
+          page,
+          movieId: 0,
+          seasonId: 0,
+          episodeId: 0,
+          search: "",
+          sort: "added",
+        });
+        consecutiveErrors = 0;
+      } catch (err: any) {
+        consecutiveErrors++;
+        logger.warn(
+          `[CatalogSync] [${mediaType}] Backfill page ${page} failed (${consecutiveErrors}/3): ${err?.message || err}`
+        );
+        if (consecutiveErrors >= 3) {
+          logger.warn(`[CatalogSync] [${mediaType}] Skipping remaining backfill batch due to repeated failures`);
+          break;
+        }
+        await sleep(PAGE_DELAY_MS);
+        continue;
+      }
+
+      let list: any[] = res?.js?.data || [];
+      const totalItems = Number(res?.js?.total_items || 0);
+
+      if (mediaType === "series") {
+        list = list.filter(
+          (item: any) =>
+            item.is_series == 1 ||
+            item.is_series === "1" ||
+            item.is_series === true ||
+            (Array.isArray(item.series) && item.series.length > 0)
+        );
+      }
+
+      if (list.length === 0) {
+        done = true;
+        break;
+      }
+
+      const detailed = await this.upsertCatalogItemsDetailed(
+        profileId,
+        mediaType,
+        list,
+        page,
+        totalItems
+      );
+      const addedOnPage = detailed.totalNew;
+      pagesFetched++;
+      newItems += addedOnPage;
+      currentPage = page + 1;
+
+      const pageSize = Number(res?.js?.max_page_items || 14);
+      const estTotalPages =
+        totalItems > 0 ? Math.max(page, Math.ceil(totalItems / pageSize)) : endPage;
+      this.progress = {
+        ...this.progress,
+        phase: mediaType,
+        mode: "incremental",
+        currentPage: page,
+        totalPages: estTotalPages,
+        pagesSyncedThisRun: this.progress.pagesSyncedThisRun + 1,
+        newItemsThisRun: this.progress.newItemsThisRun + addedOnPage,
+        percent: Math.min(100, Math.round((page / Math.max(1, estTotalPages)) * 100)),
+      };
+      if (
+        (totalItems > 0 && page * pageSize >= totalItems) ||
+        page >= MAX_FULL_PAGES_PER_TYPE
+      ) {
+        done = true;
+        break;
+      }
+
+      await sleep(PAGE_DELAY_MS);
+    }
+
+    logger.info(
+      `[CatalogSync] [${mediaType}] Completed backfill batch: pagesFetched=${pagesFetched}, newItems=${newItems}, nextPage=${currentPage}, done=${done}`
+    );
+    return { pagesFetched, newItems, nextPage: currentPage, done };
+  }
+
   public async runSync(
     mode: "incremental" | "full" = "incremental",
     force = false
@@ -298,31 +547,91 @@ class CatalogSyncService {
 
     this.isSyncing = true;
     this.lastError = null;
+    this.progress = {
+      phase: "movie",
+      mode,
+      currentPage: 1,
+      totalPages: 0,
+      pagesSyncedThisRun: 0,
+      newItemsThisRun: 0,
+      percent: 0,
+    };
     try {
       const profileId = await this.getActiveProfileId();
       logger.info(`[CatalogSync] Starting ${mode} sync for profile ${profileId}`);
 
-      const movieRes = await this.syncMediaType(profileId, "movie", mode, force);
-      const seriesRes = await this.syncMediaType(profileId, "series", mode, force);
+      const movieRes = await this.syncMediaType(profileId, "movie", mode, force).catch((err) => {
+        logger.warn(`[CatalogSync] Movie ${mode} sync skipped after error: ${err?.message || err}`);
+        return { pagesFetched: 0, newItems: 0, newMovies: 0, newSeries: 0 };
+      });
+      const seriesRes = await this.syncMediaType(profileId, "series", mode, force).catch((err) => {
+        logger.warn(`[CatalogSync] Series ${mode} sync skipped after error: ${err?.message || err}`);
+        return { pagesFetched: 0, newItems: 0, newMovies: 0, newSeries: 0 };
+      });
+
+      let backfillState = await this.getBackfillState(profileId);
+      let backfillMovies = { pagesFetched: 0, newItems: 0 };
+      let backfillSeries = { pagesFetched: 0, newItems: 0 };
+
+      if (mode === "full") {
+        backfillState = {
+          moviePage: 1,
+          seriesPage: 1,
+          movieDone: true,
+          seriesDone: true,
+        };
+        await this.saveBackfillState(profileId, backfillState);
+      } else {
+        // Resumable backfill of older catalog pages so incremental sync gradually indexes the full library
+        if (!backfillState.movieDone) {
+          const bf = await this.syncBackfillBatch(
+            profileId,
+            "movie",
+            Math.max(backfillState.moviePage, movieRes.pagesFetched + 1),
+            BACKFILL_PAGES_PER_RUN,
+            force
+          );
+          backfillMovies = { pagesFetched: bf.pagesFetched, newItems: bf.newItems };
+          backfillState.moviePage = bf.nextPage;
+          backfillState.movieDone = bf.done;
+          await this.saveBackfillState(profileId, backfillState);
+        }
+        if (!backfillState.seriesDone) {
+          const bf = await this.syncBackfillBatch(
+            profileId,
+            "series",
+            Math.max(backfillState.seriesPage, seriesRes.pagesFetched + 1),
+            BACKFILL_PAGES_PER_RUN,
+            force
+          );
+          backfillSeries = { pagesFetched: bf.pagesFetched, newItems: bf.newItems };
+          backfillState.seriesPage = bf.nextPage;
+          backfillState.seriesDone = bf.done;
+          await this.saveBackfillState(profileId, backfillState);
+        }
+      }
+
       const episodeSeriesCount = await this.syncWatchedEpisodes(profileId);
 
       this.lastSyncedAt = new Date();
       logger.info(
-        `[CatalogSync] Finished ${mode} sync: movies(+${movieRes.newItems} across ${movieRes.pagesFetched}p), series(+${seriesRes.newItems} across ${seriesRes.pagesFetched}p), episodes(${episodeSeriesCount} watched series)`
+        `[CatalogSync] Finished ${mode} sync: movies(+${movieRes.newItems} inc / +${backfillMovies.newItems} backfill), series(+${seriesRes.newItems} inc / +${backfillSeries.newItems} backfill), episodes(${episodeSeriesCount} watched series), backfillDone=(m:${backfillState.movieDone}, s:${backfillState.seriesDone})`
       );
 
-      if (movieRes.newItems > 0 || seriesRes.newItems > 0) {
+      const totalNewMovies = movieRes.newMovies + seriesRes.newMovies;
+      const totalNewSeries = movieRes.newSeries + seriesRes.newSeries;
+      if (totalNewMovies > 0 || totalNewSeries > 0) {
         const parts: string[] = [];
-        if (movieRes.newItems > 0) parts.push(`${movieRes.newItems} new movies`);
-        if (seriesRes.newItems > 0) parts.push(`${seriesRes.newItems} new series`);
+        if (totalNewMovies > 0) parts.push(`${totalNewMovies} new movies`);
+        if (totalNewSeries > 0) parts.push(`${totalNewSeries} new series`);
         notificationService
           .create({
             type: "new_content",
             title: "New Content Available",
             message: `Added ${parts.join(" and ")} to your catalog.`,
             meta: {
-              newMovies: movieRes.newItems,
-              newSeries: seriesRes.newItems,
+              newMovies: totalNewMovies,
+              newSeries: totalNewSeries,
             },
           })
           .catch(() => {});
@@ -333,6 +642,11 @@ class CatalogSyncService {
         mode,
         movies: movieRes,
         series: seriesRes,
+        backfill: {
+          movies: backfillMovies,
+          series: backfillSeries,
+          state: backfillState,
+        },
         watchedSeriesEpisodesUpdated: episodeSeriesCount,
       };
     } catch (err: any) {
@@ -341,6 +655,11 @@ class CatalogSyncService {
       throw err;
     } finally {
       this.isSyncing = false;
+      this.progress = {
+        ...this.progress,
+        phase: null,
+        percent: 100,
+      };
     }
   }
 }

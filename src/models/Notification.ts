@@ -31,4 +31,7 @@ export class Notification extends Model {
 
   @Column({ type: DataType.JSON, defaultValue: [] })
   readBy!: string[];
+
+  @Column({ type: DataType.JSON, defaultValue: [] })
+  dismissedBy!: string[];
 }

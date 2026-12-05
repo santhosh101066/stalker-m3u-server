@@ -48,6 +48,7 @@ async function httpRequest<T = any>(
 export class StalkerAPI implements IProvider {
   private cache = new NodeCache({ stdTTL: 3700, checkperiod: 600 });
   private random: string = "";
+  private seriesEndpointUnsupported = false;
   private uid: string = "";
   private isProfileFetching: boolean = false;
 
@@ -406,6 +407,7 @@ export class StalkerAPI implements IProvider {
   clearCache() {
     const token = this.cache.get("auth_token");
     this.cache.flushAll();
+    this.seriesEndpointUnsupported = false;
     this.inFlight.clear();
     if (token) {
       this.cache.set("auth_token", token, 3600);
@@ -759,21 +761,18 @@ export class StalkerAPI implements IProvider {
     if (search) {
       params.search = search;
     }
-
     return this.makeRequest<Data<Programs<Video>>>(
       this.getPhpUrl(),
       params,
       true,
     );
   }
-
   async getSeries({
     category = "*",
     page,
     movieId = 0,
     seasonId = 0,
     episodeId = 0,
-    disableProfile = false,
     search = "",
     sort,
     ...others
@@ -795,11 +794,44 @@ export class StalkerAPI implements IProvider {
       params.search = search;
     }
 
-    return this.makeRequest<Data<Programs<Video>>>(
+    if (!this.seriesEndpointUnsupported) {
+      let res: Data<Programs<Video>>;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          res = await this.makeRequest<Data<Programs<Video>>>(
+            this.getPhpUrl(),
+            { ...params, type: "series" },
+            true,
+          );
+          const hasData = Array.isArray(res?.js?.data) && res.js.data.length > 0;
+          if (hasData) return res;
+        } catch {
+          // Retry once after short delay before falling back to type="vod"
+        }
+        if (attempt === 1) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+      if (Number(page) === 1 && !search) {
+        this.seriesEndpointUnsupported = true;
+        logger.info("[StalkerAPI] Portal does not support type=\"series\"; caching fallback to type=\"vod\".");
+      }
+    }
+
+    const vodRes = await this.makeRequest<Data<Programs<Video>>>(
       this.getPhpUrl(),
       params,
       true,
     );
+    if (!Array.isArray(vodRes?.js?.data) || vodRes.js.data.length === 0) {
+      await new Promise((r) => setTimeout(r, 400));
+      return this.makeRequest<Data<Programs<Video>>>(
+        this.getPhpUrl(),
+        params,
+        true,
+      );
+    }
+    return vodRes;
   }
 
   async getMovieLink({
@@ -908,10 +940,39 @@ export class StalkerAPI implements IProvider {
   }
 
   async getSeriesGroups() {
-    return this.makeRequest<Data<Genre[]>>(this.getPhpUrl(), {
+    if (!this.seriesEndpointUnsupported) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const res = await this.makeRequest<Data<Genre[]>>(this.getPhpUrl(), {
+            type: "series",
+            action: "get_categories",
+          });
+          if (Array.isArray(res?.js) && res.js.length > 0) {
+            return res;
+          }
+        } catch {
+          // Retry before falling back to type="vod"
+        }
+        if (attempt === 1) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+      this.seriesEndpointUnsupported = true;
+      logger.info("[StalkerAPI] Portal does not support type=\"series\" categories; caching fallback to type=\"vod\".");
+    }
+
+    const vodRes = await this.makeRequest<Data<Genre[]>>(this.getPhpUrl(), {
       type: "vod",
       action: "get_categories",
     });
+    if (!Array.isArray(vodRes?.js) || vodRes.js.length === 0) {
+      await new Promise((r) => setTimeout(r, 400));
+      return this.makeRequest<Data<Genre[]>>(this.getPhpUrl(), {
+        type: "vod",
+        action: "get_categories",
+      });
+    }
+    return vodRes;
   }
 
   async getEPG(channelId: string, date?: string) {

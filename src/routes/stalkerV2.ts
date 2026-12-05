@@ -486,12 +486,18 @@ export const stalkerV2: ServerRoute[] = [
         const isLive = query.live === "true" || query.live === "1" || query.refresh === "true";
         const itemsPerApiPage = 14;
 
-        // Serve top-level movie listing & search from local CatalogItem when synced and not forced live
+        // Serve local search from CatalogItem whenever synced; serve browsing from CatalogItem only after full backfill completes
         if (!isLive && !movieId && !seasonId && !episodeId) {
           const totalCatalogMovies = await CatalogItem.count({
             where: { profileId, mediaType: "movie" },
           });
-          if (totalCatalogMovies > 0) {
+          const backfillState = totalCatalogMovies > 0
+            ? await catalogSyncService.getBackfillState(profileId)
+            : null;
+          const canServeLocal =
+            totalCatalogMovies > 0 && (Boolean(search) || Boolean(backfillState?.movieDone));
+
+          if (canServeLocal) {
             const where: any = { profileId, mediaType: "movie" };
             if (!allowAdult) where.isAdult = false;
             if (category && category !== "*" && category !== "0") {
@@ -580,8 +586,9 @@ export const stalkerV2: ServerRoute[] = [
           (res && res.js && Number(res.js.total_items)) ?? 0;
 
         if (!movieId && !seasonId && !episodeId && !search && firstPageData.length > 0) {
+          const fallbackCat = category && category !== "*" && category !== "0" ? String(category) : undefined;
           catalogSyncService
-            .upsertCatalogItems(profileId, "movie", firstPageData, Number(page), actualTotalItems)
+            .upsertCatalogItems(profileId, "movie", firstPageData, Number(page), actualTotalItems, fallbackCat)
             .catch(() => {});
         }
 
@@ -651,12 +658,18 @@ export const stalkerV2: ServerRoute[] = [
         const isLive = query.live === "true" || query.live === "1" || query.refresh === "true";
         const itemsPerApiPage = 14;
 
-        // Serve top-level series listing & search from local CatalogItem when synced and not forced live
+        // Serve local search from CatalogItem whenever synced; serve browsing from CatalogItem only after full backfill completes
         if (!isLive && !movieId && !seasonId && !episodeId) {
           const totalCatalogSeries = await CatalogItem.count({
             where: { profileId, mediaType: "series" },
           });
-          if (totalCatalogSeries > 0) {
+          const backfillState = totalCatalogSeries > 0
+            ? await catalogSyncService.getBackfillState(profileId)
+            : null;
+          const canServeLocal =
+            totalCatalogSeries > 0 && (Boolean(search) || Boolean(backfillState?.seriesDone));
+
+          if (canServeLocal) {
             const where: any = { profileId, mediaType: "series" };
             if (!allowAdult) where.isAdult = false;
             if (category && category !== "*" && category !== "0") {
@@ -778,8 +791,9 @@ export const stalkerV2: ServerRoute[] = [
           (res && res.js && Number(res.js.total_items)) ?? 0;
 
         if (!movieId && !seasonId && !episodeId && !search && firstPageData.length > 0) {
+          const fallbackCat = category && category !== "*" && category !== "0" ? String(category) : undefined;
           catalogSyncService
-            .upsertCatalogItems(profileId, "series", firstPageData, Number(page), actualTotalItems)
+            .upsertCatalogItems(profileId, "series", firstPageData, Number(page), actualTotalItems, fallbackCat)
             .catch(() => {});
         } else if (movieId && seasonId && !episodeId && firstPageData.length > 0) {
           catalogSyncService

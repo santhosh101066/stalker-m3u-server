@@ -41,14 +41,21 @@ class BackgroundJobService {
     logger.info("[BackgroundJobService] Running startup catalog check...");
     try {
       const status = await catalogSyncService.getStatus();
-      if (status.counts.movies === 0 && status.counts.series === 0) {
-        logger.info("[BackgroundJobService] Local catalog empty — starting initial incremental sync...");
+      const needsBackfill =
+        !status.backfill?.movieDone || !status.backfill?.seriesDone;
+      if (
+        (status.counts.movies === 0 && status.counts.series === 0) ||
+        needsBackfill
+      ) {
+        logger.info(
+          `[BackgroundJobService] Starting startup catalog sync & backfill (movies=${status.counts.movies}, series=${status.counts.series}, moviePage=${status.backfill?.moviePage}, seriesPage=${status.backfill?.seriesPage})...`
+        );
         const res = await catalogSyncService.runSync("incremental");
         this.lastCatalogSyncMs = Date.now();
         logger.info(`[BackgroundJobService] Initial catalog sync completed: ${JSON.stringify(res)}`);
       } else {
         logger.info(
-          `[BackgroundJobService] Local catalog already populated (movies=${status.counts.movies}, series=${status.counts.series}, episodes=${status.counts.episodes}).`
+          `[BackgroundJobService] Local catalog already synced (movies=${status.counts.movies}, series=${status.counts.series}, episodes=${status.counts.episodes}).`
         );
       }
     } catch (err) {
