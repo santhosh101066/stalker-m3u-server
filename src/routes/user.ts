@@ -48,9 +48,9 @@ export const userRoutes: ServerRoute[] = [
           avatarUrl: user.avatarUrl,
           preferences: user.preferences || {}
         };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error fetching user profile:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -89,9 +89,9 @@ export const userRoutes: ServerRoute[] = [
         await user.save();
 
         return { success: true, preferences: user.preferences };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error updating user preferences:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -107,7 +107,8 @@ export const userRoutes: ServerRoute[] = [
       try {
         const profileId = await getActiveProfileId();
         const progressRecords = await UserProgress.findAll({
-          where: { userId: userPayload.userId, profileId }
+          where: { userId: userPayload.userId, profileId },
+          order: [["updatedAt", "DESC"]],
         });
         const mapped = progressRecords.map((r) => {
           const json: any = r.toJSON ? r.toJSON() : r;
@@ -121,9 +122,9 @@ export const userRoutes: ServerRoute[] = [
           return json;
         });
         return mapped;
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error fetching user progress:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -154,19 +155,46 @@ export const userRoutes: ServerRoute[] = [
           }
         }
 
+        const m = (parsedMeta && typeof parsedMeta === "object" ? parsedMeta : {}) as Record<string, any>;
+        const isSeries =
+          m.is_series == 1 ||
+          m.is_series === true ||
+          m.type === "series" ||
+          m.series_number !== undefined ||
+          m.is_episode == 1 ||
+          Boolean(m.series_id);
+        const mediaType = isSeries ? "series" : m.type === "tv" ? "tv" : "movie";
+        const seriesId = isSeries
+          ? String(
+              m.series_id ||
+                (m.mediaId && String(m.mediaId) !== String(mediaId) ? m.mediaId : "") ||
+                ""
+            ) || null
+          : null;
+        const normalizedMeta = isSeries
+          ? { ...m, is_series: 1, type: "series", ...(seriesId ? { series_id: seriesId } : {}) }
+          : m;
+
         await UserProgress.upsert({
           userId: userPayload.userId,
           profileId,
           mediaId: String(mediaId),
           progress: Number(progress || 0),
           completed: !!completed,
-          meta: parsedMeta ?? {}
+          mediaType,
+          seriesId,
+          seasonId: m.seasonId !== undefined && m.seasonId !== null ? String(m.seasonId) : null,
+          episodeNumber: m.series_number !== undefined ? Number(m.series_number) || null : null,
+          duration: m.duration !== undefined ? Number(m.duration) || null : null,
+          title: m.title || m.name ? String(m.title || m.name).trim() : null,
+          posterUrl: m.screenshot_uri ? String(m.screenshot_uri) : null,
+          meta: normalizedMeta,
         });
 
         return { success: true };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error updating progress:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -198,9 +226,9 @@ export const userRoutes: ServerRoute[] = [
         }
 
         return { success: true };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error clearing history:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -233,9 +261,9 @@ export const userRoutes: ServerRoute[] = [
           },
         });
         return { success: true };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error deleting progress:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -281,9 +309,9 @@ export const userRoutes: ServerRoute[] = [
         await user.save();
 
         return { success: true, avatarUrl: urlPath };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error uploading avatar:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },

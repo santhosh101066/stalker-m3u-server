@@ -49,18 +49,35 @@ export async function initDB() {
       // Table may not exist yet, sync() will create it
     }
 
-    // Migrate user_progress: drop old table if it lacks profileId column
+    // Migrate user_progress: drop old table if it lacks profileId, or add missing structured columns BEFORE sync()
+    // (sequelize.sync() creates indexes like user_progress_series_id and fails if columns don't exist yet)
     try {
       const [columns] = await sequelize.query("PRAGMA table_info('user_progress');") as any;
       if (columns && columns.length > 0) {
-        const hasProfileId = columns.some((c: any) => c.name === "profileId");
-        if (!hasProfileId) {
+        const existingCols = new Set(columns.map((c: any) => c.name));
+        if (!existingCols.has("profileId")) {
           console.log("Migration: Recreating user_progress table to include profileId...");
           await sequelize.query("DROP TABLE `user_progress`;");
+        } else {
+          const requiredUserProgressCols: Array<[string, string]> = [
+            ["mediaType", "TEXT"],
+            ["seriesId", "TEXT"],
+            ["seasonId", "TEXT"],
+            ["episodeNumber", "INTEGER"],
+            ["duration", "REAL"],
+            ["title", "TEXT"],
+            ["posterUrl", "TEXT"],
+          ];
+          for (const [colName, colType] of requiredUserProgressCols) {
+            if (!existingCols.has(colName)) {
+              await sequelize.query(`ALTER TABLE \`user_progress\` ADD COLUMN \`${colName}\` ${colType};`);
+              console.log(`Migration: Added ${colName} column to user_progress table.`);
+            }
+          }
         }
       }
-    } catch {
-      // Table may not exist yet
+    } catch (err) {
+      console.error("Migration check error for user_progress:", err);
     }
 
     await sequelize.sync();
@@ -102,6 +119,46 @@ export async function initDB() {
       console.log("Migration: Added dismissedBy column to notifications table.");
     } catch {
       // Ignore if the column already exists
+    }
+
+    // Backfill structured user_progress columns from legacy meta JSON
+    try {
+      const legacyRows = await UserProgress.findAll({
+        where: { mediaType: null },
+      });
+      for (const row of legacyRows) {
+        const m = (row.meta && typeof row.meta === "object" ? row.meta : {}) as Record<string, any>;
+        const isSeries =
+          m.is_series == 1 ||
+          m.is_series === true ||
+          m.type === "series" ||
+          m.series_number !== undefined ||
+          m.is_episode == 1 ||
+          Boolean(m.series_id);
+        const mediaType = isSeries ? "series" : m.type === "tv" ? "tv" : "movie";
+        const seriesId = isSeries
+          ? String(
+              m.series_id ||
+                (m.mediaId && String(m.mediaId) !== String(row.mediaId) ? m.mediaId : "") ||
+                ""
+            ) || null
+          : null;
+        await row.update({
+          mediaType,
+          seriesId,
+          seasonId: m.seasonId !== undefined && m.seasonId !== null ? String(m.seasonId) : null,
+          episodeNumber: m.series_number !== undefined ? Number(m.series_number) || null : null,
+          duration: m.duration !== undefined ? Number(m.duration) || null : null,
+          title: m.title || m.name ? String(m.title || m.name).trim() : null,
+          posterUrl: m.screenshot_uri ? String(m.screenshot_uri) : null,
+          meta: isSeries ? { ...m, is_series: 1, type: "series", ...(seriesId ? { series_id: seriesId } : {}) } : m,
+        });
+      }
+      if (legacyRows.length > 0) {
+        console.log(`Migration: Backfilled structured columns for ${legacyRows.length} user_progress rows.`);
+      }
+    } catch {
+      // Ignore backfill errors on empty/fresh DB
     }
 
   } catch (error) {

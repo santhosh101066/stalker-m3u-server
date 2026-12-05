@@ -57,6 +57,28 @@ export const aiChatRoutes: ServerRoute[] = [
   },
   {
     method: "POST",
+    path: "/api/ai/diagnose-issue",
+    handler: async (request, h) => {
+      try {
+        const body = (request.payload as any) || {};
+        const errorTitle = String(body.errorTitle || "").trim();
+        const errorDescription = String(body.errorDescription || "").trim();
+        if (!errorTitle && !errorDescription) {
+          return h.response({ error: "errorTitle or errorDescription is required" }).code(400);
+        }
+        const diagnosis = await aiChatService.diagnoseIssue({
+          errorTitle,
+          errorDescription,
+          mediaInfo: body.mediaInfo || null,
+        });
+        return h.response({ success: true, diagnosis });
+      } catch (err: any) {
+        return h.response({ error: err?.message || "Diagnosis failed" }).code(500);
+      }
+    },
+  },
+  {
+    method: "POST",
     path: "/api/ai/chat/stream",
     handler: async (request, h) => {
       const user = (request.plugins as any).user;

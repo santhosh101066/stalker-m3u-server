@@ -159,9 +159,9 @@ export const authRoutes: ServerRoute[] = [
             avatarUrl: user.avatarUrl
           }
         };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error during Google auth:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -275,9 +275,9 @@ export const authRoutes: ServerRoute[] = [
             avatarUrl: user.avatarUrl
           }
         };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error during credentials login:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -331,9 +331,9 @@ export const authRoutes: ServerRoute[] = [
           success: true,
           message: "Signup successful. Your request for access has been submitted. Please wait for administrator approval."
         };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error during credentials signup:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -371,9 +371,9 @@ export const authRoutes: ServerRoute[] = [
           accessToken,
           refreshToken
         };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error during token refresh:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -404,9 +404,9 @@ export const authRoutes: ServerRoute[] = [
           verificationUrl,
           expiresIn: 300 // 5 minutes in seconds
         };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error generating device code:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -475,9 +475,9 @@ export const authRoutes: ServerRoute[] = [
         }
 
         return { status: record.status };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error polling device code:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -517,9 +517,9 @@ export const authRoutes: ServerRoute[] = [
         await record.save();
 
         return { success: true, message: "Device successfully authorized!" };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error authorizing device code:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -553,9 +553,9 @@ export const authRoutes: ServerRoute[] = [
         await sendPasswordResetEmail(user.name, user.email, resetLink);
 
         return { success: true, message: "If an account exists with this email, a reset link has been sent." };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error in forgot-password:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -592,9 +592,9 @@ export const authRoutes: ServerRoute[] = [
         await user.save();
 
         return { success: true, message: "Password reset successfully. You can now log in." };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error in reset-password:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },

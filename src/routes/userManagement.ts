@@ -20,9 +20,9 @@ export const userManagementRoutes: ServerRoute[] = [
           order: [["createdAt", "DESC"]]
         });
         return users;
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error listing users:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -94,9 +94,9 @@ export const userManagementRoutes: ServerRoute[] = [
         delete resUser.passwordHash;
         delete resUser.salt;
         return resUser;
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error creating user:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -167,9 +167,9 @@ export const userManagementRoutes: ServerRoute[] = [
         delete resUser.passwordHash;
         delete resUser.salt;
         return resUser;
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error updating user:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -197,9 +197,9 @@ export const userManagementRoutes: ServerRoute[] = [
 
         await user.destroy();
         return { success: true, message: "User deleted successfully" };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error deleting user:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -229,9 +229,9 @@ export const userManagementRoutes: ServerRoute[] = [
         }
 
         return { success: true, message: `Invitation sent to ${user.email}` };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error sending invitation:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -250,9 +250,9 @@ export const userManagementRoutes: ServerRoute[] = [
           limit: 100,
         });
         return reports;
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error listing error reports:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -301,9 +301,9 @@ export const userManagementRoutes: ServerRoute[] = [
             ? `Report marked as ${status} and resolution email sent to ${report.userEmail}.`
             : `Report updated to ${status}.`,
         };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error updating error report:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },
@@ -325,9 +325,9 @@ export const userManagementRoutes: ServerRoute[] = [
 
         await report.destroy();
         return { success: true, message: "Report deleted successfully" };
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error deleting error report:", error);
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },

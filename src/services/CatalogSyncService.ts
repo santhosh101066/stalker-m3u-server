@@ -60,6 +60,10 @@ class CatalogSyncService {
     this.lastUserTrafficMs = Date.now();
   }
 
+  public isSyncRunning(): boolean {
+    return this.isSyncing;
+  }
+
   public isUserIdle(thresholdMs = 20_000): boolean {
     return Date.now() - this.lastUserTrafficMs > thresholdMs;
   }

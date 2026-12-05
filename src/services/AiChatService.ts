@@ -1636,6 +1636,197 @@ class AiChatService {
 
     onEvent("done", { model });
   }
+
+  public async diagnoseIssue(params: {
+    errorTitle: string;
+    errorDescription: string;
+    mediaInfo?: Record<string, any> | null;
+  }): Promise<{
+    isValidBug: boolean;
+    summary: string;
+    quickFixSteps: string[];
+    shouldSubmitReport: boolean;
+  }> {
+    const apiKey = process.env.NVIDIA_API_KEY;
+    const status = await catalogSyncService.getStatus();
+
+    if (!apiKey) {
+      return {
+        isValidBug: true,
+        summary: "AI diagnostics unavailable; you can submit this report directly to the admin.",
+        quickFixSteps: [
+          "Try clicking Clear Cache & Reload in the report dialog.",
+          "Try toggling Live refresh in the top bar.",
+        ],
+        shouldSubmitReport: true,
+      };
+    }
+
+    const diagTools: OpenAIToolDef[] = [
+      {
+        type: "function",
+        function: {
+          name: "check_catalog_and_provider_status",
+          description:
+            "Check current catalog sync status, last sync error, and whether the upstream provider is responsive.",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "check_media_item",
+          description:
+            "Inspect the affected movie or series in the local catalog database by mediaId or title.",
+          parameters: {
+            type: "object",
+            properties: {
+              mediaId: { type: "string" },
+              title: { type: "string" },
+            },
+          },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "check_recent_error_reports",
+          description:
+            "Check recent admin error reports to see if other users reported a similar issue.",
+          parameters: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+            },
+          },
+        },
+      },
+    ];
+
+    const prompt = [
+      "You are a technical diagnostics assistant for an IPTV streaming portal.",
+      "Use the diagnostic tools (`check_catalog_and_provider_status`, `check_media_item`, `check_recent_error_reports`) to inspect the issue before concluding.",
+      `Error Title: ${params.errorTitle}`,
+      `Description: ${params.errorDescription}`,
+      `Media Info: ${JSON.stringify(params.mediaInfo || {})}`,
+      'After checking tools, return ONLY raw JSON: {"isValidBug":boolean,"summary":"short 1-2 sentence diagnosis","quickFixSteps":["step 1","step 2"],"shouldSubmitReport":boolean}',
+    ].join("\n");
+
+    const diagMessages: any[] = [{ role: "user", content: prompt }];
+    const profileId = await catalogSyncService.getActiveProfileId();
+
+    try {
+      for (let round = 0; round < 4; round++) {
+        const resp = await axios.post(
+          NVIDIA_API_URL,
+          {
+            model: this.getModel(),
+            messages: diagMessages,
+            tools: diagTools,
+            tool_choice: "auto",
+            temperature: 0.2,
+            max_tokens: 1024,
+          },
+          {
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${apiKey}`,
+            },
+            timeout: 20000,
+          }
+        );
+
+        const msg = resp.data?.choices?.[0]?.message;
+        if (!msg) break;
+        const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+
+        if (toolCalls.length === 0) {
+          let raw = String(msg.content || "")
+            .replace(/<think>[\s\S]*?<\/think>/gi, "")
+            .trim();
+          raw = raw
+            .replace(/^```json\s*/i, "")
+            .replace(/^```\s*/i, "")
+            .replace(/```\s*$/i, "")
+            .trim();
+          const jsonMatch = raw.match(/\{[\s\S]*\}/);
+          if (!jsonMatch) throw new Error("No JSON diagnosis");
+          const parsed = JSON.parse(jsonMatch[0]);
+          return {
+            isValidBug: parsed.isValidBug !== false,
+            summary: String(parsed.summary || "Checked issue details."),
+            quickFixSteps: Array.isArray(parsed.quickFixSteps)
+              ? parsed.quickFixSteps.map(String).slice(0, 4)
+              : [],
+            shouldSubmitReport: parsed.shouldSubmitReport !== false,
+          };
+        }
+
+        diagMessages.push({
+          role: "assistant",
+          content: msg.content ?? null,
+          tool_calls: toolCalls,
+        });
+
+        for (const tc of toolCalls) {
+          const fnName = tc.function?.name;
+          let args: any = {};
+          try {
+            args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+          } catch {
+            args = {};
+          }
+          let result: any = {};
+          if (fnName === "check_catalog_and_provider_status") {
+            result = {
+              status: await catalogSyncService.getStatus(profileId),
+              providerIdle: serverManager.getProvider().isIdle(5000),
+            };
+          } else if (fnName === "check_media_item") {
+            const where: any = { profileId };
+            if (args.mediaId) where.externalId = String(args.mediaId);
+            else if (args.title) where.title = { [Op.like]: `%${String(args.title).trim()}%` };
+            const found = await CatalogItem.findOne({ where });
+            result = found
+              ? {
+                  found: true,
+                  title: found.title,
+                  mediaType: found.mediaType,
+                  hasCmd: Boolean(found.data?.cmd),
+                }
+              : { found: false };
+          } else if (fnName === "check_recent_error_reports") {
+            const recent = await ErrorReport.findAll({
+              order: [["createdAt", "DESC"]],
+              limit: 8,
+            });
+            result = {
+              count: recent.length,
+              reports: recent.map((r) => ({
+                id: r.id,
+                status: r.status,
+                errorTitle: r.errorTitle,
+                mediaTitle: r.mediaInfo?.title || null,
+              })),
+            };
+          }
+          diagMessages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            content: JSON.stringify(result),
+          });
+        }
+      }
+      throw new Error("Diagnosis loop exceeded max rounds");
+    } catch {
+      return {
+        isValidBug: true,
+        summary: "Could not complete automated check; you can proceed to submit the report.",
+        quickFixSteps: ["Try Clear Cache & Reload if playback is stuck."],
+        shouldSubmitReport: true,
+      };
+    }
+  }
 }
 
 export const aiChatService = new AiChatService();

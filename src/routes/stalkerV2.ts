@@ -564,14 +564,18 @@ export const stalkerV2: ServerRoute[] = [
           token: query.token,
           sort: sortParam,
         });
-
         if (res && res.js && Array.isArray(res.js.data)) {
-          const isSeasonContext = !!seasonId && !episodeId;
+          const isEpisodeContext = !!movieId && !!seasonId && !episodeId;
           const isSeriesContext = !!movieId && !seasonId && !episodeId;
           res.js.data = res.js.data.map((item: any) => {
+            const isFile = item.is_file === true || Boolean(item.cmd);
             const isEpisode =
-              isSeasonContext || !!item.series_number || item.is_episode;
-            const isSeason = isSeriesContext && !isEpisode;
+              isEpisodeContext || !!item.series_number || Boolean(item.is_episode);
+            const isSeason =
+              isSeriesContext &&
+              !isEpisode &&
+              !isFile &&
+              (item.is_season === true || !item.cmd);
             return {
               ...item,
               is_episode: isEpisode ? 1 : item.is_episode,
@@ -579,7 +583,6 @@ export const stalkerV2: ServerRoute[] = [
             };
           });
         }
-
         let firstPageData =
           res && res.js && Array.isArray(res.js.data) ? res.js.data : [];
         const actualTotalItems =

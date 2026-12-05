@@ -32,6 +32,8 @@ import { notificationRoutes } from "./routes/notifications";
 import { aiChatRoutes } from "./routes/aiChat";
 import { socketService } from "./services/SocketService";
 import { catalogSyncService } from "./services/CatalogSyncService";
+import { notificationService } from "./services/NotificationService";
+import { User } from "./models/User";
 
 import { initDB } from "./db";
 import { migrateToProfiles, loadActiveProfileFromDB } from "./config/server";
@@ -44,6 +46,7 @@ const dataDir = process.env.DATABASE_PATH
   ? path.dirname(process.env.DATABASE_PATH)
   : path.join(process.cwd(), "data");
 const uploadDir = path.join(dataDir, "uploads");
+const userActivityThrottle = new Map<number, number>();
 
 const init = async () => {
   await initDB();
@@ -137,6 +140,40 @@ const init = async () => {
 
     // Attach user metadata to plugins state so handlers can access it
     (request.plugins as any).user = user;
+
+    // Throttled user activity tracking & 7-day welcome-back notification
+    if (user?.userId) {
+      const now = Date.now();
+      const lastRecorded = userActivityThrottle.get(user.userId) || 0;
+      if (now - lastRecorded > 60 * 60 * 1000) {
+        userActivityThrottle.set(user.userId, now);
+        User.findByPk(user.userId)
+          .then(async (dbUser) => {
+            if (!dbUser) return;
+            const prevActive = Number((dbUser.preferences as any)?.lastActiveAt || 0);
+            const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+            if (prevActive > 0 && now - prevActive > sevenDaysMs) {
+              notificationService
+                .create({
+                  userId: dbUser.id,
+                  type: "info",
+                  title: "Welcome back! ✨",
+                  message:
+                    "We missed you! Something fresh is cooking in your catalog—check out the latest additions.",
+                  meta: { action: "welcome_back" },
+                })
+                .catch(() => {});
+            }
+            dbUser.preferences = {
+              ...(dbUser.preferences || {}),
+              lastActiveAt: now,
+            } as any;
+            await dbUser.save();
+          })
+          .catch(() => {});
+      }
+    }
+
     return h.continue;
   });
 
@@ -186,6 +223,28 @@ const init = async () => {
 
       return h.file(filePath);
     },
+  });
+
+  // Ensure 500 / Boom error responses include the actual error message in the JSON payload
+  server.ext("onPreResponse", (request, h) => {
+    const response = request.response as any;
+    if (response?.isBoom) {
+      const statusCode = response.output?.statusCode || 500;
+      const actualMessage =
+        response.message || response.output?.payload?.message || "Internal Server Error";
+      if (statusCode >= 500) {
+        logger.error(
+          `[API Error] ${request.method.toUpperCase()} ${request.path} -> ${statusCode}: ${actualMessage}`,
+        );
+      }
+      if (response.output?.payload) {
+        response.output.payload.message = actualMessage;
+        if (!response.output.payload.details && actualMessage) {
+          response.output.payload.details = actualMessage;
+        }
+      }
+    }
+    return h.continue;
   });
 
   server.events.on("response", function (request) {

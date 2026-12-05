@@ -1,10 +1,12 @@
 import { fetchAndCacheEpg, getEpgCache } from "@/utils/epg";
 import { serverManager } from "@/serverManager";
 import { catalogSyncService } from "@/services/CatalogSyncService";
+import { carouselService } from "@/services/CarouselService";
 import { logger } from "@/utils/logger";
 
 const EPG_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const CATALOG_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+const CAROUSEL_UPDATE_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const IDLE_THRESHOLD_MS = 30 * 1000;
 const CHECK_INTERVAL_MS = 15 * 60 * 1000;
 
@@ -12,6 +14,7 @@ class BackgroundJobService {
   private interval: NodeJS.Timeout | null = null;
   private isUpdatingEpg = false;
   private lastCatalogSyncMs = 0;
+  private lastCarouselRefreshMs = 0;
 
   start() {
     if (this.interval) return;
@@ -24,6 +27,11 @@ class BackgroundJobService {
     setTimeout(() => {
       this.checkInitialCatalogSync();
     }, 30_000);
+
+    // Kick off initial AI carousel check 90s after startup if empty
+    setTimeout(() => {
+      this.checkAndRefreshCarousel(true);
+    }, 90_000);
 
     this.interval = setInterval(() => {
       this.runJobs();
@@ -69,6 +77,7 @@ class BackgroundJobService {
     try {
       await this.checkAndUpdateEpg();
       await this.checkAndSyncCatalog();
+      await this.checkAndRefreshCarousel();
       logger.info("[BackgroundJobService] Scheduled job tick completed.");
     } catch (err) {
       logger.error(`[BackgroundJobService] Error running jobs: ${err}`);
@@ -90,6 +99,30 @@ class BackgroundJobService {
       logger.info(`[BackgroundJobService] Scheduled catalog sync completed: ${JSON.stringify(res)}`);
     } catch (err) {
       logger.error(`[BackgroundJobService] Catalog sync error: ${err}`);
+    }
+  }
+
+  private async checkAndRefreshCarousel(initialOnlyIfEmpty = false) {
+    const now = Date.now();
+    if (!initialOnlyIfEmpty && now - this.lastCarouselRefreshMs < CAROUSEL_UPDATE_INTERVAL_MS) {
+      return;
+    }
+    if (catalogSyncService.isSyncRunning() || !catalogSyncService.isUserIdle(IDLE_THRESHOLD_MS)) {
+      return;
+    }
+    try {
+      if (initialOnlyIfEmpty) {
+        const existing = await carouselService.getAutoSlides();
+        if (existing.length > 0) {
+          this.lastCarouselRefreshMs = now;
+          return;
+        }
+      }
+      const slides = await carouselService.refreshAutoSlides();
+      this.lastCarouselRefreshMs = Date.now();
+      logger.info(`[BackgroundJobService] Automated AI carousel refreshed (${slides.length} slides).`);
+    } catch (err) {
+      logger.warn(`[BackgroundJobService] Automated AI carousel refresh skipped: ${err}`);
     }
   }
 

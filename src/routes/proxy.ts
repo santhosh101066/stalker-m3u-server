@@ -99,7 +99,7 @@ export const proxy: ServerRoute[] = [
             .response({ error: "Failed to fetch upstream content" })
             .code(error.response.status);
         }
-        return h.response({ error: "Internal Server Error" }).code(500);
+        return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
       }
     },
   },

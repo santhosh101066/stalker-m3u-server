@@ -16,6 +16,7 @@ import { EpgCache } from "@/models/EpgCache";
 import { ContentCache } from "@/models/ContentCache";
 import { CatalogItem } from "@/models/CatalogItem";
 import { CatalogEpisode } from "@/models/CatalogEpisode";
+import { carouselService } from "@/services/CarouselService";
 
 // Store uploads in the same persistent volume as the database so they survive redeployments
 const dataDir = process.env.DATABASE_PATH
@@ -136,12 +137,30 @@ export const configRoutes: ServerRoute[] = [
     path: "/api/carousel",
     handler: async (request, h) => {
       try {
-        const record = await SystemConfig.findOne({ where: { key: "carousel_slides" } });
-        return record ? record.value : [];
+        const user = (request.plugins as any).user;
+        return await carouselService.getMergedCarouselForUser(user?.userId);
       } catch (error) {
         console.error("Error fetching carousel config:", error);
         return h.response({ error: "Failed to fetch carousel configuration" }).code(500);
       }
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/admin/carousel/refresh",
+    handler: async (request, h) => {
+      const user = authCheck(request);
+      if (!user || user.role !== "admin") {
+        return h.response({ error: "Forbidden" }).code(403);
+      }
+      carouselService.refreshAutoSlides(true).catch((err) => {
+        console.error("Background AI carousel refresh failed:", err?.message || err);
+      });
+      return {
+        success: true,
+        started: true,
+        message: "AI carousel refresh started in background.",
+      };
     },
   },
   {
