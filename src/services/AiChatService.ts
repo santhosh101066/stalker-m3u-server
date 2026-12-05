@@ -400,32 +400,67 @@ class AiChatService {
 
     const results: Array<{ source: string; title: string; summary: string }> = [];
 
-    // 0. SearXNG (local/self-hosted JSON search if running or SEARXNG_URL is set)
-    const searxngUrl = (process.env.SEARXNG_URL || "http://localhost:8888").replace(/\/+$/, "");
+    // 0. SearXNG (local/self-hosted search: try JSON first, fall back to HTML results)
+    const searxngUrl = (process.env.SEARXNG_URL || "http://192.168.0.102:8888").replace(/\/+$/, "");
     try {
       const sxResp = await axios.get(`${searxngUrl}/search`, {
         params: { q: query, format: "json", language: "en" },
-        timeout: 3000,
+        timeout: 4500,
+        validateStatus: () => true,
       });
-      const sxResults: any[] = Array.isArray(sxResp.data?.results)
-        ? sxResp.data.results
-        : [];
-      for (const r of sxResults.slice(0, 4)) {
-        const title = String(r?.title || "").trim();
-        const summary = String(r?.content || "").replace(/\s+/g, " ").trim();
-        if (title && summary) {
-          results.push({
-            source: r?.engine ? `SearXNG (${r.engine})` : "SearXNG",
-            title: title.slice(0, 120),
-            summary: summary.slice(0, 380),
-          });
+      if (sxResp.status === 200 && Array.isArray(sxResp.data?.results)) {
+        for (const r of sxResp.data.results.slice(0, 5)) {
+          const title = String(r?.title || "").trim();
+          const summary = String(r?.content || "").replace(/\s+/g, " ").trim();
+          if (title && summary) {
+            results.push({
+              source: r?.engine ? `SearXNG (${r.engine})` : "SearXNG",
+              title: title.slice(0, 120),
+              summary: summary.slice(0, 380),
+            });
+          }
+        }
+      } else {
+        const htmlResp = await axios.get(`${searxngUrl}/search`, {
+          params: { q: query, language: "en" },
+          headers: { "User-Agent": "Mozilla/5.0" },
+          timeout: 4500,
+        });
+        const html = typeof htmlResp.data === "string" ? htmlResp.data : "";
+        const stripHtml = (s: string) =>
+          s
+            .replace(/<[^>]+>/g, " ")
+            .replace(/&amp;/g, "&")
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&middot;/g, "·")
+            .replace(/\s+/g, " ")
+            .trim();
+        const articles = Array.from(
+          html.matchAll(/<article[^>]*class="[^"]*result[^"]*"[^>]*>([\s\S]*?)<\/article>/gi)
+        );
+        for (const a of articles.slice(0, 5)) {
+          const block = a[1] || "";
+          const tMatch = block.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+          const pMatch = block.match(/<p[^>]*class="[^"]*content[^"]*"[^>]*>([\s\S]*?)<\/p>/i);
+          const title = stripHtml(tMatch?.[1] || "");
+          const summary = stripHtml(pMatch?.[1] || "");
+          if (title && summary) {
+            results.push({
+              source: "SearXNG",
+              title: title.slice(0, 120),
+              summary: summary.slice(0, 380),
+            });
+          }
         }
       }
       if (results.length > 0) {
         return { query, count: results.length, results };
       }
     } catch {
-      // SearXNG not running / unreachable; fall through to DuckDuckGo / Wikipedia / IMDb
+      // SearXNG unreachable; fall through to DuckDuckGo / Wikipedia / IMDb
     }
 
     // 1. DuckDuckGo Lite (fast HTML snippets when not rate-limited)
