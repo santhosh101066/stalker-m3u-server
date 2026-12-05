@@ -358,8 +358,8 @@ class CatalogSyncService {
     const seriesIds = new Set<string>();
     for (const r of progressRecords) {
       const meta = r.meta as any;
-      if (meta?.is_series == 1 || meta?.type === "series") {
-        const sid = meta?.series_id || meta?.mediaId || r.mediaId;
+      if (r.mediaType === "series" || meta?.is_series == 1 || meta?.type === "series") {
+        const sid = r.seriesId || meta?.series_id || meta?.movieId || meta?.mediaId || r.mediaId;
         if (sid) seriesIds.add(String(sid));
       }
     }
@@ -372,15 +372,28 @@ class CatalogSyncService {
     for (const seriesId of seriesIds) {
       if (!this.isUserIdle(15_000)) break;
       try {
-        const seasonsRes = await provider.getSeries({
+        let usedVod = false;
+        let seasonsRes = await provider.getSeries({
           category: "*",
           page: 1,
           movieId: (Number(seriesId) || seriesId) as number,
           seasonId: 0,
           episodeId: 0,
           search: "",
-        });
-        const seasons: any[] = seasonsRes?.js?.data || [];
+        }).catch(() => null);
+        let seasons: any[] = seasonsRes?.js?.data || [];
+        if (seasons.length === 0) {
+          usedVod = true;
+          seasonsRes = await provider.getMovies({
+            category: "*",
+            page: 1,
+            movieId: (Number(seriesId) || seriesId) as number,
+            seasonId: 0,
+            episodeId: 0,
+            search: "",
+          }).catch(() => null);
+          seasons = seasonsRes?.js?.data || [];
+        }
         if (seasons.length === 0) continue;
 
         // If seasons returned episodes directly (no separate season objects)
@@ -395,15 +408,22 @@ class CatalogSyncService {
           const latestSeason = seasons[0];
           const seasonId = String(latestSeason.id || "1");
           await sleep(PAGE_DELAY_MS);
-          const epRes = await provider.getSeries({
+          const epParams = {
             category: "*",
             page: 1,
             movieId: (Number(seriesId) || seriesId) as number,
             seasonId: (Number(seasonId) || seasonId) as number,
             episodeId: 0,
             search: "",
-          });
-          const eps: any[] = epRes?.js?.data || [];
+          };
+          let epRes = usedVod
+            ? await provider.getMovies(epParams).catch(() => null)
+            : await provider.getSeries(epParams).catch(() => null);
+          let eps: any[] = epRes?.js?.data || [];
+          if (eps.length === 0 && !usedVod) {
+            epRes = await provider.getMovies(epParams).catch(() => null);
+            eps = epRes?.js?.data || [];
+          }
           if (eps.length > 0) {
             await this.upsertEpisodes(profileId, seriesId, seasonId, eps);
             updatedSeries++;
