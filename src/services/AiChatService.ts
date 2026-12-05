@@ -269,14 +269,16 @@ const ADMIN_TOOLS: OpenAIToolDef[] = [
 ];
 
 function isSeriesData(row: CatalogItem): boolean {
-  if (row.mediaType === "series") return true;
   const raw = row.data && typeof row.data === "object" ? row.data : {};
-  return (
-    raw.is_series == 1 ||
-    raw.is_series === "1" ||
-    raw.is_series === true ||
-    (Array.isArray(raw.series) && raw.series.length > 0)
-  );
+  if (raw.is_series !== undefined && raw.is_series !== null) {
+    return (
+      raw.is_series == 1 ||
+      raw.is_series === "1" ||
+      raw.is_series === true ||
+      (Array.isArray(raw.series) && raw.series.length > 0)
+    );
+  }
+  return row.mediaType === "series";
 }
 
 function formatCatalogCard(row: CatalogItem) {
@@ -444,7 +446,7 @@ class AiChatService {
     const pushCard = (card: any) => {
       const catName = genreMap.get(String(card.category_id ?? "")) || "";
       const enriched = { ...card, categoryName: catName || card.categoryName || "" };
-      const key = `${enriched.mediaType}:${enriched.id}`;
+      const key = String(enriched.id);
       if (!cardMap.has(key)) {
         cardMap.set(key, enriched);
       }
@@ -560,14 +562,21 @@ class AiChatService {
                 if (!params.allowAdult && (item.censored == 1 || String(item.censored) === "1")) {
                   continue;
                 }
+                const hasExplicitFlag = item.is_series !== undefined && item.is_series !== null;
+                const isSeries = hasExplicitFlag
+                  ? item.is_series == 1 ||
+                    item.is_series === "1" ||
+                    item.is_series === true ||
+                    (Array.isArray(item.series) && item.series.length > 0)
+                  : true;
                 pushCard({
                   ...item,
                   category_id: item.category_id ?? (catId !== "*" ? catId : undefined),
                   id: String(item.id),
                   title: item.title || item.name || "",
                   name: item.name || item.title || "",
-                  is_series: 1,
-                  mediaType: "series",
+                  is_series: isSeries ? 1 : 0,
+                  mediaType: isSeries ? "series" : "movie",
                 });
               }
             }

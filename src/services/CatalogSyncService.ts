@@ -127,12 +127,11 @@ class CatalogSyncService {
     const existing = await CatalogItem.findAll({
       where: {
         profileId,
-        mediaType,
         externalId: { [Op.in]: externalIds },
       },
-      attributes: ["externalId"],
+      attributes: ["externalId", "mediaType"],
     });
-    const existingSet = new Set(existing.map((e) => e.externalId));
+    const existingSet = new Set(existing.map((e) => `${e.mediaType}:${e.externalId}`));
 
     let newMovies = 0;
     let newSeries = 0;
@@ -142,13 +141,17 @@ class CatalogSyncService {
         const item = items[idx];
         if (!item?.id) continue;
         const extId = String(item.id);
-        const isSeriesItem =
-          mediaType === "series" ||
-          item.is_series == 1 ||
-          item.is_series === "1" ||
-          item.is_series === true ||
-          (Array.isArray(item.series) && item.series.length > 0);
-        if (!existingSet.has(extId)) {
+        const hasExplicitSeriesFlag =
+          item.is_series !== undefined && item.is_series !== null;
+        const isSeriesItem = hasExplicitSeriesFlag
+          ? item.is_series == 1 ||
+            item.is_series === "1" ||
+            item.is_series === true ||
+            (Array.isArray(item.series) && item.series.length > 0)
+          : mediaType === "series" ||
+            (Array.isArray(item.series) && item.series.length > 0);
+        const resolvedMediaType: "movie" | "series" = isSeriesItem ? "series" : "movie";
+        if (!existingSet.has(`${resolvedMediaType}:${extId}`)) {
           if (isSeriesItem) newSeries++;
           else newMovies++;
         }
@@ -163,7 +166,7 @@ class CatalogSyncService {
         await CatalogItem.upsert(
           {
             profileId,
-            mediaType,
+            mediaType: resolvedMediaType,
             externalId: extId,
             categoryId,
             title,
