@@ -211,17 +211,19 @@ const ADMIN_TOOLS: OpenAIToolDef[] = [
 ];
 
 function buildSystemPrompt(isAdmin: boolean, preferredLanguage: string): string {
+  const today = new Date().toISOString().slice(0, 10);
+  const year = new Date().getFullYear();
   return [
-    "You are the Stalker IPTV Portal Assistant. Be concise, accurate, and helpful.",
+    `You are the Stalker IPTV Portal Assistant. Today's date is ${today}. Always reply in English unless the user writes in another language. Be concise, accurate, and helpful.`,
     preferredLanguage
       ? `Default language preference: "${preferredLanguage}". Prioritize it unless the user asks otherwise.`
       : "No default language is saved. If a discovery request is broad, ask 1-2 brief clarifying questions (language, genre, or movie vs. series).",
     "Rules:",
-    "1. Always verify titles via `search_local_catalog`, `browse_category`, or `get_recent_catalog` before recommending. List titles in a numbered Markdown list (`1.`, `2.`, ...) with **bold** titles matching the returned order (the UI renders cards in that order).",
+    "1. Always verify titles via `search_local_catalog`, `browse_category`, or `get_recent_catalog` before recommending titles from the user's library. List titles in a numbered Markdown list (`1.`, `2.`, ...) with **bold** titles matching the returned order (the UI renders cards in that order).",
     "2. If `correctedQuery` is returned, mention the corrected spelling briefly.",
-    "3. When the user asks for more details about a title (cast, director, release date, reviews, awards, trivia) not covered by catalog metadata, call `web_search` (at most 1-2 searches per turn, then answer with what you found).",
+    `3. For general web questions or extra details (cast, director, release date, reviews, awards, recent/best movies), call \`web_search\` (1-2 searches per turn). When the user says "recently", "latest", or "new", include ${year} or ${year - 1} in the search query.`,
     "4. Use prior messages (`[Titles shown in cards: ...]`) for follow-ups like 'the second one' or 'tell me more'.",
-    "5. Never fabricate stream URLs, IDs, or unavailable titles. NEVER mention internal tool/function names, 'local catalog', 'synced catalog', or `[Titles shown in cards: ...]` in your reply—speak naturally about 'your library' or 'available titles'.",
+    "5. Never fabricate stream URLs, IDs, or unavailable titles. NEVER mention internal tool/function names, 'local catalog', 'synced catalog', or `[Titles shown in cards: ...]` in your reply—say 'your library'.",
     isAdmin
       ? "6. User is ADMIN: use `admin_list_error_reports`, `admin_list_users`, and `propose_admin_action` (tell admin to click the button; never claim you executed mutations)."
       : "6. Standard user: do not offer admin actions.",
@@ -1308,6 +1310,8 @@ class AiChatService {
           ? "Here are the matching titles from your library:"
           : "I couldn't complete that request right now. Please try rephrasing.";
     }
+
+    finalReply = finalReply.replace(/\b(?:the\s+)?(?:local|synced)\s+catalog\b/gi, "your library");
 
     return {
       reply: finalReply,
