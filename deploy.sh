@@ -53,6 +53,16 @@ TAR_NAME="$IMAGE_NAME.tar"
 
 COMMAND="${COMMAND:-deploy}"
 
+# Auto-detect whether remote host requires sudo for Docker
+if [ -z "$USE_SUDO" ]; then
+  if ! ssh "$REMOTE_HOST" "docker info" >/dev/null 2>&1; then
+    if ssh "$REMOTE_HOST" "sudo docker info" >/dev/null 2>&1; then
+      USE_SUDO="sudo"
+      echo "🔒 Auto-detected sudo requirement on $REMOTE_HOST (Enabling USE_SUDO=sudo)"
+    fi
+  fi
+fi
+
 # --- Helper Functions ---
 function build_and_push() {
   # Skip pulling/merging remote DB to preserve server database as-is

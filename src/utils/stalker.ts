@@ -145,6 +145,9 @@ export class StalkerAPI implements IProvider {
   }
 
   setActiveChannel(channelId: string) {
+    if (this.activeChannelId === channelId) {
+      return;
+    }
     this.activeChannelId = channelId;
     logger.info(`[Watchdog] Active channel ID updated to: ${channelId}`);
   }
@@ -183,6 +186,7 @@ export class StalkerAPI implements IProvider {
       );
 
       if (res.status === 200) {
+        logger.debug(`[Watchdog] Heartbeat successful for channel ${this.activeChannelId}`);
       } else {
         logger.warn(`[Watchdog] Unexpected status code: ${res.status}`);
       }
@@ -810,7 +814,11 @@ export class StalkerAPI implements IProvider {
     cmd?: string;
   }) {
     const hardcodedCmd = `/media/file_${id}.mpg`;
-    const primaryCmd = initialConfig.nativeCmd ? (cmd || hardcodedCmd) : (hardcodedCmd || cmd);
+    const isDirectMediaCmd = Boolean(cmd && /^\/media\/\d+\./.test(cmd));
+    const primaryCmd =
+      initialConfig.nativeCmd || isDirectMediaCmd
+        ? cmd || hardcodedCmd
+        : hardcodedCmd || cmd;
     const secondaryCmd = primaryCmd === cmd ? hardcodedCmd : cmd;
 
     const params = {
@@ -857,7 +865,11 @@ export class StalkerAPI implements IProvider {
   }) {
     const hardcodedCmd = `/media/file_${id}.mpg`;
     const defaultNonNativeCmd = initialConfig.contextPath === "" ? String(id) : hardcodedCmd;
-    const primaryCmd = initialConfig.nativeCmd ? (cmd || defaultNonNativeCmd) : defaultNonNativeCmd;
+    const isDirectMediaCmd = Boolean(cmd && /^\/media\/\d+\./.test(cmd));
+    const primaryCmd =
+      initialConfig.nativeCmd || isDirectMediaCmd
+        ? cmd || defaultNonNativeCmd
+        : defaultNonNativeCmd;
     const secondaryCmd = primaryCmd === cmd ? defaultNonNativeCmd : (cmd || hardcodedCmd);
 
     const params = {

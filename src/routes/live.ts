@@ -1,4 +1,4 @@
-import { cmdPlayerV2 } from "@/utils/cmdPlayer";
+import { cmdPlayerV2, invalidateStreamLink } from "@/utils/cmdPlayer";
 import axios, { AxiosError, AxiosResponse } from "axios";
 import { ServerRoute } from "@hapi/hapi";
 import { http, https } from "follow-redirects";
@@ -12,8 +12,8 @@ import { logger } from "@/utils/logger";
 const SECRET_KEY = appConfig.proxy.secretKey;
 const sequenceRegex = /#EXT-X-MEDIA-SEQUENCE:(\d+)/;
 
-const httpAgent = new http.Agent({ keepAlive: true });
-const httpsAgent = new https.Agent({ keepAlive: true });
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 100, timeout: 30000 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 100, timeout: 30000 });
 
 function generateSignedUrl(resourceId: string): string {
   const sig = require("crypto")
@@ -37,11 +37,55 @@ interface CacheRecord {
   segments: Map<number, string>;
   segmentBaseUrls?: Map<number, string>;
   subpath?: string;
+  activeQuery?: string; // Latest query parameters (e.g. "?token=...") from the upstream CDN
 }
 
-const cache = new NodeCache({ stdTTL: 30, checkperiod: 10 });
+const cache = new NodeCache({ stdTTL: 300, checkperiod: 30 });
 
 const pendingCommands = new Map<string, Promise<void>>();
+const pendingTokenRefreshes = new Map<string, Promise<string | null>>();
+
+/**
+ * Refreshes only the CDN token (?token=...) without wiping the existing cached segments window.
+ * This prevents stream discontinuity / freezes on the client when tokens expire.
+ */
+async function refreshStreamTokenOnly(cmd: string): Promise<string | null> {
+  if (pendingTokenRefreshes.has(cmd)) {
+    return pendingTokenRefreshes.get(cmd)!;
+  }
+
+  const promise = (async () => {
+    try {
+      logger.info(`[TokenRefresh] Refreshing token only for ${cmd}...`);
+      invalidateStreamLink(cmd);
+      const newMasterUrl = await cmdPlayerV2(cmd, undefined, undefined, true);
+      if (!newMasterUrl) return null;
+
+      const parsed = new URL(newMasterUrl);
+      const newQuery = parsed.search; // e.g. "?token=6465e943..."
+      if (newQuery) {
+        const record = cache.get<CacheRecord>(cmd);
+        if (record) {
+          record.activeQuery = newQuery;
+          // Also update base URL in case edge IP shifted slightly while retaining segment map
+          const newBase = newMasterUrl.substring(0, newMasterUrl.lastIndexOf("/") + 1);
+          record.baseUrl = newBase;
+          cache.set(cmd, record);
+          logger.info(`[TokenRefresh] Successfully updated token for ${cmd} in-place: ${newQuery}`);
+        }
+      }
+      return newQuery;
+    } catch (err: any) {
+      logger.error(`[TokenRefresh] Failed to refresh token for ${cmd}: ${err.message || err}`);
+      return null;
+    } finally {
+      pendingTokenRefreshes.delete(cmd);
+    }
+  })();
+
+  pendingTokenRefreshes.set(cmd, promise);
+  return promise;
+}
 
 async function populateCache(cmd: string): Promise<void> {
   if (pendingCommands.has(cmd)) {
@@ -56,11 +100,13 @@ async function populateCache(cmd: string): Promise<void> {
     logger.info(`[populateCache] Fetching master playlist for ${cmd}: ${masterUrl}`);
     const masterRes = await axios.get(masterUrl, {
       headers: { "User-Agent": "VLC/3.0.18" },
-      timeout: 8000,
+      timeout: 15000,
     });
 
     const finalUrl = (masterRes as any)?.request?.res?.responseUrl || masterUrl;
     const baseUrl = finalUrl.substring(0, finalUrl.lastIndexOf("/") + 1);
+    const parsedFinal = new URL(finalUrl);
+    let activeQuery = parsedFinal.search;
     const rawLines = typeof masterRes.data === "string" ? masterRes.data.split("\n") : [];
 
     let subpath = rawLines.find(
@@ -75,10 +121,14 @@ async function populateCache(cmd: string): Promise<void> {
       logger.info(`[populateCache] Found sub-playlist ${subpath}, fetching: ${subUrl}`);
       const mediaRes = await axios.get(subUrl, {
         headers: { "User-Agent": "VLC/3.0.18" },
-        timeout: 8000,
+        timeout: 15000,
       });
       playlistData = mediaRes.data;
       finalBaseUrl = subUrl.substring(0, subUrl.lastIndexOf("/") + 1);
+      const parsedSub = new URL(subUrl);
+      if (parsedSub.search) {
+        activeQuery = parsedSub.search;
+      }
     } else {
       logger.info(`[populateCache] No subpath found; treating master as direct media playlist.`);
     }
@@ -99,7 +149,29 @@ async function populateCache(cmd: string): Promise<void> {
     logger.info(
       `[populateCache] Successfully cached ${segments.size} segments for ${cmd}. Start Seq: ${seqMatch ? seqMatch[1] : 0}`,
     );
-    cache.set(cmd, { baseUrl: finalBaseUrl, segments, subpath } as CacheRecord);
+    const existing = cache.get<CacheRecord>(cmd);
+    const mergedSegments = existing ? existing.segments : new Map<number, string>();
+    const mergedBaseUrls = existing?.segmentBaseUrls || new Map<number, string>();
+    segments.forEach((val, key) => {
+      mergedSegments.set(key, val);
+      mergedBaseUrls.set(key, finalBaseUrl);
+    });
+    // Keep at most 60 segments in memory to avoid uncontrolled growth
+    if (mergedSegments.size > 60) {
+      const keys = Array.from(mergedSegments.keys()).sort((a, b) => a - b);
+      const toRemove = keys.slice(0, keys.length - 60);
+      toRemove.forEach((k) => {
+        mergedSegments.delete(k);
+        mergedBaseUrls.delete(k);
+      });
+    }
+    cache.set(cmd, {
+      baseUrl: finalBaseUrl,
+      segments: mergedSegments,
+      segmentBaseUrls: mergedBaseUrls,
+      subpath: subpath || existing?.subpath,
+      activeQuery: activeQuery || existing?.activeQuery,
+    } as CacheRecord);
   };
 
   const promise = initCache().finally(() => {
@@ -141,10 +213,17 @@ async function handleProxy(cmd: string, play: string | undefined, h: any, subpat
 
     const fetchPlaylist = async (url: string, isSubpath: boolean = false) => {
       const headers = { "User-Agent": "VLC/3.0.18" };
-      let res = await axios.get(url, { headers, timeout: 8000, validateStatus: () => true });
+      let res: any;
+      try {
+        res = await axios.get(url, { headers, timeout: 15000, validateStatus: () => true });
+      } catch (networkErr: any) {
+        logger.warn(`[live.m3u8] Fetch playlist failed (${networkErr.message || networkErr}). Refreshing master URL...`);
+        res = { status: 502, data: null };
+      }
 
-      if (!isSubpath && [301, 302, 403].includes(res.status)) {
-        const newMasterUrl = await cmdPlayerV2(cmd);
+      if (!isSubpath && [301, 302, 403, 502].includes(res.status)) {
+        invalidateStreamLink(cmd);
+        const newMasterUrl = await cmdPlayerV2(cmd, undefined, undefined, true);
         logger.info(`Refreshed Master URL: ${newMasterUrl}`);
 
         if (newMasterUrl) {
@@ -156,7 +235,12 @@ async function handleProxy(cmd: string, play: string | undefined, h: any, subpat
             record.baseUrl = newBaseUrl;
             cache.set(cmd, record as CacheRecord);
           }
-          res = await axios.get(newMasterUrl, { headers, timeout: 8000, validateStatus: () => true });
+          try {
+            res = await axios.get(newMasterUrl, { headers, timeout: 15000, validateStatus: () => true });
+          } catch (retryErr: any) {
+            logger.error(`[live.m3u8] Retry fetching master URL failed: ${retryErr.message || retryErr}`);
+            return h.response({ error: "Upstream connection error" }).code(502);
+          }
         }
       }
       return res;
@@ -180,7 +264,8 @@ async function handleProxy(cmd: string, play: string | undefined, h: any, subpat
 
     // If initial fetch fails or is unauthorized, refresh master URL once
     if (res.status === 403 || res.status >= 400) {
-      const newMasterUrl = await cmdPlayerV2(cmd);
+      invalidateStreamLink(cmd);
+      const newMasterUrl = await cmdPlayerV2(cmd, undefined, undefined, true);
       if (!newMasterUrl) return h.response({ error: "Stream Not Found" }).code(404);
 
       const newBaseUrl = newMasterUrl.substring(0, newMasterUrl.lastIndexOf("/") + 1);
@@ -224,6 +309,13 @@ async function handleProxy(cmd: string, play: string | undefined, h: any, subpat
       record.segmentBaseUrls = new Map();
     }
 
+    try {
+      const parsedTarget = new URL(targetUrl);
+      if (parsedTarget.search) {
+        record.activeQuery = parsedTarget.search;
+      }
+    } catch (_) {}
+
     const lines = playlistText.split("\n");
     const modifiedLines = lines.map((line: string) => {
       let currentLine = line;
@@ -259,6 +351,14 @@ async function handleProxy(cmd: string, play: string | undefined, h: any, subpat
       modifiedLines.unshift("#EXTM3U");
     }
 
+    if (record.segments.size > 60) {
+      const keys = Array.from(record.segments.keys()).sort((a, b) => a - b);
+      const toRemove = keys.slice(0, keys.length - 60);
+      toRemove.forEach((k) => {
+        record.segments.delete(k);
+        record.segmentBaseUrls?.delete(k);
+      });
+    }
     cache.set(cmd, record as CacheRecord);
     return h
       .response(modifiedLines.join("\n"))
@@ -340,6 +440,9 @@ export const liveRoutes: ServerRoute[] = [
 
       if (id && initialConfig.providerType !== "xtream") {
         stalkerApi.setActiveChannel(id);
+        stalkerApi.startWatchdog(25).catch((err) => {
+          logger.warn(`[Watchdog] Failed to start watchdog for channel ${id}: ${err.message || err}`);
+        });
       }
 
       if (initialConfig.providerType === "xtream") {
@@ -475,19 +578,32 @@ export const liveRoutes: ServerRoute[] = [
         if (!segmentPath) return h.response("Segment path invalid").code(404);
 
         const effectiveSegmentBaseUrl = record.segmentBaseUrls?.get(seqId) || record.variantBaseUrl || record.baseUrl;
-        const segmentUrl = new URL(segmentPath, effectiveSegmentBaseUrl).href;
+        let segmentUrl = new URL(segmentPath, effectiveSegmentBaseUrl).href;
 
-        try {
-          return await new Promise((resolve, reject) => {
-            const parsedUrl = new URL(segmentUrl);
+        // Ensure older buffered segments always use the latest valid upstream token
+        if (record.activeQuery) {
+          try {
+            const parsedSeg = new URL(segmentUrl);
+            const activeParams = new URLSearchParams(record.activeQuery);
+            if (activeParams.has("token")) {
+              parsedSeg.searchParams.set("token", activeParams.get("token")!);
+              segmentUrl = parsedSeg.href;
+            }
+          } catch (_) {}
+        }
+
+        logger.info(`[Player] Fetching segment ${seqId} from: ${segmentUrl}`);
+
+        const fetchSegmentStream = (urlStr: string): Promise<any> => {
+          return new Promise((resolve, reject) => {
+            const parsedUrl = new URL(urlStr);
             const isHttps = parsedUrl.protocol === "https:";
             const client = isHttps ? https : http;
-
             const agent = isHttps ? httpsAgent : httpAgent;
 
             const headers: Record<string, string> = {
               "User-Agent": "VLC/3.0.18",
-              Referer: segmentUrl,
+              Referer: urlStr,
             };
 
             ["range", "accept", "accept-encoding"].forEach((header) => {
@@ -503,48 +619,109 @@ export const liveRoutes: ServerRoute[] = [
               path: parsedUrl.pathname + parsedUrl.search,
               headers,
               agent,
+              timeout: 15000,
             };
 
             const req = client.request(options, (res) => {
               if (![200, 206].includes(res.statusCode || 0)) {
                 res.resume();
                 return reject(
-                  new Error(
-                    `Failed to fetch segment: Upstream ${res.statusCode}`,
-                  ),
+                  new Error(`Failed to fetch segment: Upstream ${res.statusCode}`)
                 );
               }
 
               const response = h
                 .response(res)
                 .code(res.statusCode || 200)
-                .type(
-                  res.headers["content-type"] || "application/octet-stream",
-                );
+                .type(res.headers["content-type"] || "application/octet-stream");
 
-              ["content-length", "accept-ranges", "content-range"].forEach(
-                (header) => {
-                  if (res.headers[header]) {
-                    response.header(header, res.headers[header] as string);
-                  }
-                },
-              );
+              ["content-length", "accept-ranges", "content-range"].forEach((header) => {
+                if (res.headers[header]) {
+                  response.header(header, res.headers[header] as string);
+                }
+              });
 
               resolve(response);
             });
 
-            req.setTimeout(10000, () => {
+            req.on("timeout", () => {
               req.destroy();
               reject(new Error("Stream request timeout"));
             });
 
             req.on("error", (err) => {
               logger.error(`[Player] HTTP stream error: ${err}`);
-              reject(new Error("Stream connection failed"));
+              reject(new Error(`Stream connection failed: ${err.message || err}`));
             });
 
             req.end();
           });
+        };
+
+        try {
+          try {
+            return await fetchSegmentStream(segmentUrl);
+          } catch (initialErr: any) {
+            // If upstream returned 404, 403, or connection error (e.g. socket hang up/reset due to CDN token change), refresh token in-place first
+            const errMsg = initialErr.message || "";
+            const isRetriable =
+              errMsg.includes("Upstream 404") ||
+              errMsg.includes("Upstream 403") ||
+              errMsg.includes("Stream connection failed") ||
+              errMsg.includes("Stream request timeout");
+
+            if (isRetriable) {
+              logger.warn(`[Player] Segment ${seqId} failed with ${errMsg}. Attempting fast in-place token renewal...`);
+              const newTokenQuery = await refreshStreamTokenOnly(cmd);
+              let retrySuccess = false;
+
+              if (newTokenQuery) {
+                const refreshedRecord = cache.get<CacheRecord>(cmd);
+                const segPath = refreshedRecord?.segments.get(seqId) || segmentPath;
+                const effBase = refreshedRecord?.segmentBaseUrls?.get(seqId) || refreshedRecord?.variantBaseUrl || refreshedRecord?.baseUrl || effectiveSegmentBaseUrl;
+                let fastRetryUrl = new URL(segPath, effBase).href;
+                try {
+                  const parsedFast = new URL(fastRetryUrl);
+                  const activeParams = new URLSearchParams(newTokenQuery);
+                  if (activeParams.has("token")) {
+                    parsedFast.searchParams.set("token", activeParams.get("token")!);
+                    fastRetryUrl = parsedFast.href;
+                  }
+                } catch (_) {}
+
+                try {
+                  logger.info(`[Player] Retrying segment ${seqId} with renewed token: ${fastRetryUrl}`);
+                  const res = await fetchSegmentStream(fastRetryUrl);
+                  retrySuccess = true;
+                  return res;
+                } catch (retryTokenErr: any) {
+                  logger.warn(`[Player] Retry with renewed token failed (${retryTokenErr.message || retryTokenErr}). Falling back to full cache refresh...`);
+                }
+              }
+
+              if (!retrySuccess) {
+                await populateCache(cmd);
+                const refreshedRecord = cache.get<CacheRecord>(cmd);
+                const refreshedPath = refreshedRecord?.segments.get(seqId);
+                if (refreshedPath) {
+                  const refreshedBaseUrl = refreshedRecord?.segmentBaseUrls?.get(seqId) || refreshedRecord?.variantBaseUrl || refreshedRecord?.baseUrl;
+                  let retryUrl = new URL(refreshedPath, refreshedBaseUrl).href;
+                  if (refreshedRecord?.activeQuery) {
+                    try {
+                      const parsedRetry = new URL(retryUrl);
+                      const activeParams = new URLSearchParams(refreshedRecord.activeQuery);
+                      if (activeParams.has("token")) {
+                        parsedRetry.searchParams.set("token", activeParams.get("token")!);
+                        retryUrl = parsedRetry.href;
+                      }
+                    } catch (_) {}
+                  }
+                  return await fetchSegmentStream(retryUrl);
+                }
+              }
+            }
+            throw initialErr;
+          }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           logger.error(`[Player] Error fetching segment: ${message}`);
