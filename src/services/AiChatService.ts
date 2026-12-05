@@ -1330,7 +1330,7 @@ class AiChatService {
           tools,
           tool_choice: "auto",
           temperature: 0.3,
-          max_tokens: 1600,
+          max_tokens: 3072,
         },
         {
           headers: {
@@ -1394,7 +1394,7 @@ class AiChatService {
               },
             ],
             temperature: 0.3,
-            max_tokens: 1600,
+            max_tokens: 3072,
           },
           {
             headers: {
@@ -1743,7 +1743,7 @@ class AiChatService {
           tools,
           tool_choice: "auto",
           temperature: 0.3,
-          max_tokens: 1600,
+          max_tokens: 3072,
           stream: true,
         }),
       });
@@ -1997,7 +1997,7 @@ class AiChatService {
             tools: diagTools,
             tool_choice: "auto",
             temperature: 0.2,
-            max_tokens: 1600,
+            max_tokens: 3072,
           },
           {
             headers: {
