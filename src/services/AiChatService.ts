@@ -132,6 +132,21 @@ const BASE_TOOLS: OpenAIToolDef[] = [
       parameters: { type: "object", properties: {} },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description:
+        "Search the web (Wikipedia/IMDb) for extra details about a movie or series (cast, director, release date, reviews, awards, trivia) when not in catalog metadata.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Title and topic (e.g. 'Mangalavaaram 2023 cast')" },
+        },
+        required: ["query"],
+      },
+    },
+  },
 ];
 
 const ADMIN_TOOLS: OpenAIToolDef[] = [
@@ -204,11 +219,12 @@ function buildSystemPrompt(isAdmin: boolean, preferredLanguage: string): string 
     "Rules:",
     "1. Always verify titles via `search_local_catalog`, `browse_category`, or `get_recent_catalog` before recommending. List titles in a numbered Markdown list (`1.`, `2.`, ...) with **bold** titles matching the returned order (the UI renders cards in that order).",
     "2. If `correctedQuery` is returned, mention the corrected spelling briefly.",
-    "3. Use prior messages (`[Titles shown in cards: ...]`) for follow-ups like 'the second one' or 'tell me more'.",
-    "4. Never fabricate stream URLs, IDs, or unavailable titles.",
+    "3. When the user asks for more details about a title (cast, director, release date, reviews, awards, trivia) not covered by catalog metadata, call `web_search` (at most 1-2 searches per turn, then answer with what you found).",
+    "4. Use prior messages (`[Titles shown in cards: ...]`) for follow-ups like 'the second one' or 'tell me more'.",
+    "5. Never fabricate stream URLs, IDs, or unavailable titles. NEVER mention internal tool/function names, 'local catalog', 'synced catalog', or `[Titles shown in cards: ...]` in your reply—speak naturally about 'your library' or 'available titles'.",
     isAdmin
-      ? "5. User is ADMIN: use `admin_list_error_reports`, `admin_list_users`, and `propose_admin_action` (tell admin to click the button; never claim you executed mutations)."
-      : "5. Standard user: do not offer admin actions.",
+      ? "6. User is ADMIN: use `admin_list_error_reports`, `admin_list_users`, and `propose_admin_action` (tell admin to click the button; never claim you executed mutations)."
+      : "6. Standard user: do not offer admin actions.",
   ].join("\n");
 }
 
@@ -374,6 +390,81 @@ function selectFinalCards(finalReply: string, cards: any[]): any[] {
 class AiChatService {
   public getModel(): string {
     return process.env.NVIDIA_CHAT_MODEL || DEFAULT_CHAT_MODEL;
+  }
+
+  private async runWebSearch(rawQuery: string) {
+    const query = String(rawQuery || "").trim();
+    if (!query) return { results: [] };
+
+    const results: Array<{ source: string; title: string; summary: string }> = [];
+
+    // 1. Wikipedia search + summary extract
+    try {
+      const searchResp = await axios.get("https://en.wikipedia.org/w/api.php", {
+        params: {
+          action: "query",
+          list: "search",
+          srsearch: query,
+          srlimit: 2,
+          format: "json",
+        },
+        headers: { "User-Agent": "StalkerPortalAssistant/1.0" },
+        timeout: 4000,
+      });
+      const hits: any[] = searchResp.data?.query?.search || [];
+      const titles = hits.map((h) => h.title).filter(Boolean);
+      if (titles.length > 0) {
+        const extResp = await axios.get("https://en.wikipedia.org/w/api.php", {
+          params: {
+            action: "query",
+            prop: "extracts",
+            explaintext: 1,
+            exchars: 1200,
+            titles: titles.slice(0, 1).join("|"),
+            format: "json",
+          },
+          headers: { "User-Agent": "StalkerPortalAssistant/1.0" },
+          timeout: 4000,
+        });
+        const pages = extResp.data?.query?.pages || {};
+        for (const p of Object.values(pages) as any[]) {
+          if (p?.title && p?.extract) {
+            results.push({
+              source: "Wikipedia",
+              title: String(p.title),
+              summary: String(p.extract).replace(/\s+/g, " ").trim().slice(0, 1100),
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore transient Wikipedia failure
+    }
+
+    // 2. IMDb suggestion metadata (year, cast, type)
+    try {
+      const slug = encodeURIComponent(query.toLowerCase());
+      const imdbResp = await axios.get(
+        `https://v3.sg.media-imdb.com/suggestion/x/${slug}.json`,
+        { headers: { "User-Agent": "Mozilla/5.0" }, timeout: 3000 }
+      );
+      const list: any[] = Array.isArray(imdbResp.data?.d) ? imdbResp.data.d : [];
+      for (const x of list.slice(0, 2)) {
+        if (!x?.l) continue;
+        const parts = [x.q, x.y ? String(x.y) : "", x.s ? `Cast: ${x.s}` : ""].filter(Boolean);
+        if (parts.length > 0) {
+          results.push({
+            source: "IMDb",
+            title: String(x.l),
+            summary: parts.join(" • "),
+          });
+        }
+      }
+    } catch {
+      // Ignore transient IMDb failure
+    }
+
+    return { query, count: results.length, results };
   }
 
   public isConfigured(): boolean {
@@ -674,6 +765,19 @@ class AiChatService {
 
     const qLower = searchTokens.join(" ");
     const qCompact = qLower.replace(/\s+/g, "");
+    const titleMatched = cards.filter((item) => {
+      const t = String(item.title || "").toLowerCase();
+      const tCompact = t.replace(/[^a-z0-9]/g, "");
+      return (
+        t.includes(qLower) ||
+        tCompact.includes(qCompact) ||
+        searchTokens.every((tok) => t.includes(tok))
+      );
+    });
+    if (titleMatched.length > 0) {
+      cards = titleMatched;
+    }
+
     cards.sort((a, b) => {
       const score = (item: any) => {
         const t = String(item.title || "").toLowerCase();
@@ -952,6 +1056,10 @@ class AiChatService {
           return await catalogSyncService.getStatus(profileId);
         }
 
+        case "web_search": {
+          return await this.runWebSearch(args?.query);
+        }
+
         case "set_preferred_language": {
           const lang = String(args?.language || "").trim();
           if (dbUser) {
@@ -1111,7 +1219,7 @@ class AiChatService {
           tools,
           tool_choice: "auto",
           temperature: 0.3,
-          max_tokens: 1024,
+          max_tokens: 1600,
         },
         {
           headers: {
@@ -1161,10 +1269,43 @@ class AiChatService {
       }
     }
 
+    if (!finalReply && conversation.some((m) => m.role === "tool")) {
+      try {
+        const finalResp = await axios.post(
+          NVIDIA_API_URL,
+          {
+            model,
+            messages: [
+              ...conversation,
+              {
+                role: "user",
+                content: "Summarize the answer using the information already gathered above.",
+              },
+            ],
+            temperature: 0.3,
+            max_tokens: 1600,
+          },
+          {
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${apiKey}`,
+            },
+            timeout: 30000,
+          }
+        );
+        finalReply = String(finalResp.data?.choices?.[0]?.message?.content || "")
+          .replace(/<think>[\s\S]*?<\/think>/gi, "")
+          .replace(/<think>[\s\S]*$/gi, "")
+          .trim();
+      } catch {
+        // Fall through to generic fallback
+      }
+    }
+
     if (!finalReply) {
       finalReply =
         collectedCards.size > 0
-          ? "Here are the matching titles from your catalog:"
+          ? "Here are the matching titles from your library:"
           : "I couldn't complete that request right now. Please try rephrasing.";
     }
 
@@ -1233,6 +1374,8 @@ class AiChatService {
           return `Checking latest ${args?.mediaType || "catalog"} additions...`;
         case "get_catalog_status":
           return "Checking catalog sync status...";
+        case "web_search":
+          return `Searching the web for "${String(args?.query || "").trim()}"...`;
         case "list_categories":
           return `Looking up categories${args?.filter ? ` matching "${args.filter}"` : ""}...`;
         case "browse_category":
@@ -1258,6 +1401,8 @@ class AiChatService {
           return `Loaded ${result?.count ?? 0} recent title(s)`;
         case "get_catalog_status":
           return `Catalog: ${result?.counts?.movies ?? 0} movies, ${result?.counts?.series ?? 0} series`;
+        case "web_search":
+          return `Found ${result?.count ?? 0} web result(s)`;
         case "list_categories":
           return `Found ${result?.count ?? 0} matching categories`;
         case "browse_category":
@@ -1329,6 +1474,8 @@ class AiChatService {
         }
         case "get_catalog_status":
           return await catalogSyncService.getStatus(profileId);
+        case "web_search":
+          return await this.runWebSearch(args?.query);
         case "set_preferred_language": {
           const lang = String(args?.language || "").trim();
           if (dbUser) {
@@ -1483,7 +1630,7 @@ class AiChatService {
           tools,
           tool_choice: "auto",
           temperature: 0.3,
-          max_tokens: 1024,
+          max_tokens: 1600,
           stream: true,
         }),
       });
@@ -1737,7 +1884,7 @@ class AiChatService {
             tools: diagTools,
             tool_choice: "auto",
             temperature: 0.2,
-            max_tokens: 1024,
+            max_tokens: 1600,
           },
           {
             headers: {
