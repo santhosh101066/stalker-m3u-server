@@ -1,4 +1,5 @@
 import { ServerRoute } from "@hapi/hapi";
+import { Op } from "sequelize";
 import { initialConfig } from "@/config/server";
 import { serverManager } from "@/serverManager";
 import axios from "axios";
@@ -11,6 +12,9 @@ import {
 } from "@/utils/storage";
 import { ConfigProfile } from "@/models/ConfigProfile";
 import { ContentCache } from "@/models/ContentCache";
+import { CatalogItem } from "@/models/CatalogItem";
+import { CatalogEpisode } from "@/models/CatalogEpisode";
+import { catalogSyncService } from "@/services/CatalogSyncService";
 import { stalkerApi } from "@/utils/stalker";
 import { Readable } from "stream";
 import crypto from "crypto";
@@ -479,11 +483,60 @@ export const stalkerV2: ServerRoute[] = [
           }
         }
 
+        const isLive = query.live === "true" || query.live === "1" || query.refresh === "true";
+        const itemsPerApiPage = 14;
+
+        // Serve top-level movie listing & search from local CatalogItem when synced and not forced live
+        if (!isLive && !movieId && !seasonId && !episodeId) {
+          const totalCatalogMovies = await CatalogItem.count({
+            where: { profileId, mediaType: "movie" },
+          });
+          if (totalCatalogMovies > 0) {
+            const where: any = { profileId, mediaType: "movie" };
+            if (!allowAdult) where.isAdult = false;
+            if (category && category !== "*" && category !== "0") {
+              where.categoryId = String(category);
+            }
+            if (search) {
+              where.title = { [Op.like]: `%${String(search).trim()}%` };
+            }
+            const order: any =
+              query.sort === "alphabetic"
+                ? [["title", "ASC"]]
+                : query.sort === "oldest"
+                  ? [["addedOrder", "ASC"]]
+                  : [["addedOrder", "DESC"]];
+
+            const { count, rows } = await CatalogItem.findAndCountAll({
+              where,
+              order,
+              limit: itemsPerApiPage,
+              offset: (Number(page) - 1) * itemsPerApiPage,
+            });
+
+            if (count > 0 || search || !category || category === "*") {
+              const data = rows.map((r) => r.data);
+              return {
+                success: true,
+                page: Number(page),
+                pageAtaTime: 1,
+                total_items: count,
+                actual_length: itemsPerApiPage,
+                total_loaded: data.length,
+                data,
+                errors: false,
+                source: "local",
+                isPortal: initialConfig.providerType === "stalker",
+              };
+            }
+          }
+        }
+
         // Generate custom parameter key hash
         const cacheKey = generateCacheKey("movies", query);
 
-        // Skip cache checks if live filter operations are targeted
-        if (!search) {
+        // Skip cache checks if live or search
+        if (!isLive && !search) {
           const cachedRecord = await ContentCache.findOne({
             where: { profileId, cacheKey },
           });
@@ -493,7 +546,6 @@ export const stalkerV2: ServerRoute[] = [
           }
         }
 
-        const itemsPerApiPage = 14;
         let sortParam = query.sort === "alphabetic" ? "name" : "added";
 
         const res = await serverManager.getProvider().getMovies({
@@ -527,6 +579,12 @@ export const stalkerV2: ServerRoute[] = [
         const actualTotalItems =
           (res && res.js && Number(res.js.total_items)) ?? 0;
 
+        if (!movieId && !seasonId && !episodeId && !search && firstPageData.length > 0) {
+          catalogSyncService
+            .upsertCatalogItems(profileId, "movie", firstPageData, Number(page), actualTotalItems)
+            .catch(() => {});
+        }
+
         const responsePayload = {
           success: true,
           page: Number(page),
@@ -536,6 +594,7 @@ export const stalkerV2: ServerRoute[] = [
           total_loaded: firstPageData.length,
           data: firstPageData,
           errors: false,
+          source: "live",
           isPortal: initialConfig.providerType === "stalker",
         };
 
@@ -589,9 +648,85 @@ export const stalkerV2: ServerRoute[] = [
           }
         }
 
+        const isLive = query.live === "true" || query.live === "1" || query.refresh === "true";
+        const itemsPerApiPage = 14;
+
+        // Serve top-level series listing & search from local CatalogItem when synced and not forced live
+        if (!isLive && !movieId && !seasonId && !episodeId) {
+          const totalCatalogSeries = await CatalogItem.count({
+            where: { profileId, mediaType: "series" },
+          });
+          if (totalCatalogSeries > 0) {
+            const where: any = { profileId, mediaType: "series" };
+            if (!allowAdult) where.isAdult = false;
+            if (category && category !== "*" && category !== "0") {
+              where.categoryId = String(category);
+            }
+            if (search) {
+              where.title = { [Op.like]: `%${String(search).trim()}%` };
+            }
+            const order: any =
+              sort === "alphabetic"
+                ? [["title", "ASC"]]
+                : sort === "oldest"
+                  ? [["addedOrder", "ASC"]]
+                  : [["addedOrder", "DESC"]];
+
+            const { count, rows } = await CatalogItem.findAndCountAll({
+              where,
+              order,
+              limit: itemsPerApiPage,
+              offset: (Number(page) - 1) * itemsPerApiPage,
+            });
+
+            if (count > 0 || search || !category || category === "*") {
+              const data = rows.map((r) => r.data);
+              return {
+                success: true,
+                page: Number(page),
+                pageAtaTime: 1,
+                total_items: count,
+                actual_length: itemsPerApiPage,
+                total_loaded: data.length,
+                data,
+                errors: false,
+                source: "local",
+                isPortal: initialConfig.providerType === "stalker",
+              };
+            }
+          }
+        }
+
+        // Serve cached episodes when available and not forced live
+        if (!isLive && movieId && seasonId && !episodeId && Number(page) === 1) {
+          const cachedEps = await CatalogEpisode.findAll({
+            where: {
+              profileId,
+              seriesId: String(movieId),
+              seasonId: String(seasonId),
+            },
+            order: [["seriesNumber", "ASC"]],
+          });
+          if (cachedEps.length > 0) {
+            const data = cachedEps.map((e) => e.data);
+            return {
+              success: true,
+              page: 1,
+              pageAtaTime: 1,
+              total_items: data.length,
+              actual_length: itemsPerApiPage,
+              total_loaded: data.length,
+              data,
+              errors: false,
+              source: "local",
+              isPortal: initialConfig.providerType === "stalker",
+            };
+          }
+        }
+
         const cacheKey = generateCacheKey("series", query);
 
-        if (!search) {
+        if (!isLive && !search) {
           const cachedRecord = await ContentCache.findOne({
             where: { profileId, cacheKey },
           });
@@ -601,7 +736,6 @@ export const stalkerV2: ServerRoute[] = [
           }
         }
 
-        const itemsPerApiPage = 14;
         let sortParam = sort === "alphabetic" ? "name" : "added";
 
         const res = await serverManager.getProvider().getSeries({
@@ -643,6 +777,16 @@ export const stalkerV2: ServerRoute[] = [
         const actualTotalItems =
           (res && res.js && Number(res.js.total_items)) ?? 0;
 
+        if (!movieId && !seasonId && !episodeId && !search && firstPageData.length > 0) {
+          catalogSyncService
+            .upsertCatalogItems(profileId, "series", firstPageData, Number(page), actualTotalItems)
+            .catch(() => {});
+        } else if (movieId && seasonId && !episodeId && firstPageData.length > 0) {
+          catalogSyncService
+            .upsertEpisodes(profileId, String(movieId), String(seasonId), firstPageData)
+            .catch(() => {});
+        }
+
         const responsePayload = {
           success: true,
           page: Number(page),
@@ -652,6 +796,7 @@ export const stalkerV2: ServerRoute[] = [
           total_loaded: firstPageData.length,
           data: firstPageData,
           errors: false,
+          source: "live",
           isPortal: initialConfig.providerType === "stalker",
         };
 
@@ -1190,6 +1335,36 @@ export const stalkerV2: ServerRoute[] = [
       } catch (error: any) {
         console.error("Download proxy error:", error.message);
         return h.response({ error: "Failed to proxy download" }).code(500);
+      }
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/v2/catalog/status",
+    handler: async (_request, h) => {
+      try {
+        const status = await catalogSyncService.getStatus();
+        return h.response({ success: true, ...status });
+      } catch (err: any) {
+        return h.response({ success: false, error: err?.message || "Failed" }).code(500);
+      }
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/v2/catalog/sync",
+    handler: async (request, h) => {
+      try {
+        const body = (request.payload as any) || {};
+        const mode = body.mode === "full" ? "full" : "incremental";
+        if (mode === "full") {
+          catalogSyncService.runSync("full", true).catch(() => {});
+          return h.response({ success: true, started: true, mode: "full" });
+        }
+        const result = await catalogSyncService.runSync("incremental", true);
+        return h.response({ success: true, ...result });
+      } catch (err: any) {
+        return h.response({ success: false, error: err?.message || "Sync failed" }).code(500);
       }
     },
   },

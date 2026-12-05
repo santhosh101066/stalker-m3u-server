@@ -9,13 +9,16 @@ import { EpgCache } from "../models/EpgCache";
 import { User } from "../models/User";
 import { DeviceCode } from "../models/DeviceCode";
 import { UserProgress } from "../models/UserProgress";
-import { ContentCache } from "../models/ContentCache"; 
+import { ContentCache } from "../models/ContentCache";
 import { ErrorReport } from "../models/ErrorReport";
+import { CatalogItem } from "../models/CatalogItem";
+import { CatalogEpisode } from "../models/CatalogEpisode";
+import { Notification } from "../models/Notification";
 
 export const sequelize = new Sequelize({
   dialect: "sqlite",
   storage: process.env.DATABASE_PATH || path.join(process.cwd(), "database.sqlite"),
-  models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ContentCache, ErrorReport],
+  models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ContentCache, ErrorReport, CatalogItem, CatalogEpisode, Notification],
   logging: false,
 });
 

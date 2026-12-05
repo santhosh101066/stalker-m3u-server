@@ -28,6 +28,7 @@ import { vodRoutes } from "./routes/vod";
 import { authRoutes } from "./routes/auth";
 import { userRoutes } from "./routes/user";
 import { userManagementRoutes } from "./routes/userManagement";
+import { notificationRoutes } from "./routes/notifications";
 import { socketService } from "./services/SocketService";
 
 import { initDB } from "./db";
@@ -88,6 +89,7 @@ const init = async () => {
   server.route(authRoutes);
   server.route(userRoutes);
   server.route(userManagementRoutes);
+  server.route(notificationRoutes);
 
   // Global Auth Interceptor for Hapi endpoints
   server.ext("onPreHandler", (request, h) => {
@@ -193,7 +195,7 @@ const init = async () => {
 
   const { backgroundJobService } =
     await import("./services/BackgroundJobService");
-  // backgroundJobService.start();
+  backgroundJobService.start();
 
   logger.info(`Server running at: ${server.info.uri}`);
 };

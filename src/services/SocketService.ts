@@ -146,6 +146,18 @@ class SocketService {
   public broadcastConfigChange(hash: string) {
     this.io?.emit("config_changed", { timestamp: Date.now(), hash });
   }
+
+  public broadcastNotification(notification: {
+    id: number;
+    userId: number | null;
+    type: string;
+    title: string;
+    message: string;
+    meta?: Record<string, any> | null;
+    createdAt: string | Date;
+  }) {
+    this.io?.emit("notification:new", notification);
+  }
 }
 
 export const socketService = new SocketService();

@@ -1,19 +1,29 @@
 import { fetchAndCacheEpg, getEpgCache } from "@/utils/epg";
 import { serverManager } from "@/serverManager";
+import { catalogSyncService } from "@/services/CatalogSyncService";
 import { logger } from "@/utils/logger";
 
 const EPG_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
-const IDLE_THRESHOLD_MS = 2 * 60 * 1000;
-const CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const CATALOG_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+const IDLE_THRESHOLD_MS = 30 * 1000;
+const CHECK_INTERVAL_MS = 15 * 60 * 1000;
 
 class BackgroundJobService {
   private interval: NodeJS.Timeout | null = null;
-  private isUpdatingEpg: boolean = false;
+  private isUpdatingEpg = false;
+  private lastCatalogSyncMs = 0;
 
   start() {
     if (this.interval) return;
 
-    logger.info("[BackgroundJobService] Starting background job service...");
+    logger.info(
+      `[BackgroundJobService] Starting background job service (check every ${CHECK_INTERVAL_MS / 60000}m, catalog sync every ${CATALOG_SYNC_INTERVAL_MS / 60000}m, EPG every ${EPG_UPDATE_INTERVAL_MS / 3600000}h)...`
+    );
+
+    // Kick off a gentle initial check 30s after startup if catalog is empty
+    setTimeout(() => {
+      this.checkInitialCatalogSync();
+    }, 30_000);
 
     this.interval = setInterval(() => {
       this.runJobs();
@@ -27,15 +37,52 @@ class BackgroundJobService {
     }
   }
 
+  private async checkInitialCatalogSync() {
+    logger.info("[BackgroundJobService] Running startup catalog check...");
+    try {
+      const status = await catalogSyncService.getStatus();
+      if (status.counts.movies === 0 && status.counts.series === 0) {
+        logger.info("[BackgroundJobService] Local catalog empty — starting initial incremental sync...");
+        const res = await catalogSyncService.runSync("incremental");
+        this.lastCatalogSyncMs = Date.now();
+        logger.info(`[BackgroundJobService] Initial catalog sync completed: ${JSON.stringify(res)}`);
+      } else {
+        logger.info(
+          `[BackgroundJobService] Local catalog already populated (movies=${status.counts.movies}, series=${status.counts.series}, episodes=${status.counts.episodes}).`
+        );
+      }
+    } catch (err) {
+      logger.warn(`[BackgroundJobService] Initial catalog sync skipped: ${err}`);
+    }
+  }
+
   private async runJobs() {
     const memory = process.memoryUsage().heapUsed / 1024 / 1024;
-    logger.info(`[BackgroundJobService] Checking jobs... Current RAM: ${Math.round(memory)}MB`);
+    logger.info(`[BackgroundJobService] Scheduled job tick started (RAM: ${Math.round(memory)}MB)`);
     try {
-      console.time("EPG_FETCH_TIME");
       await this.checkAndUpdateEpg();
-      console.timeEnd("EPG_FETCH_TIME");
+      await this.checkAndSyncCatalog();
+      logger.info("[BackgroundJobService] Scheduled job tick completed.");
     } catch (err) {
       logger.error(`[BackgroundJobService] Error running jobs: ${err}`);
+    }
+  }
+
+  private async checkAndSyncCatalog() {
+    const now = Date.now();
+    if (now - this.lastCatalogSyncMs < CATALOG_SYNC_INTERVAL_MS) return;
+    if (!serverManager.getProvider().isIdle(IDLE_THRESHOLD_MS)) {
+      logger.debug("[BackgroundJobService] Catalog sync deferred — server busy");
+      return;
+    }
+
+    logger.info("[BackgroundJobService] Starting scheduled catalog sync...");
+    try {
+      const res = await catalogSyncService.runSync("incremental");
+      this.lastCatalogSyncMs = Date.now();
+      logger.info(`[BackgroundJobService] Scheduled catalog sync completed: ${JSON.stringify(res)}`);
+    } catch (err) {
+      logger.error(`[BackgroundJobService] Catalog sync error: ${err}`);
     }
   }
 
