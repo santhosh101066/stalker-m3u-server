@@ -17,6 +17,11 @@ const dataDir = process.env.DATABASE_PATH
   : path.join(process.cwd(), "data");
 const uploadDir = path.join(dataDir, "uploads");
 
+const stripEpisodeSuffix = (raw: string): string =>
+  String(raw || "")
+    .replace(/(?:\s*[-–—:]\s*(?:S\d+\s*)?(?:E|Ep|Episode)\s*\d+)+\s*$/i, "")
+    .trim();
+
 const getActiveProfileId = async () => {
   const activeProfile = await ConfigProfile.findOne({
     where: { isActive: true },
@@ -167,13 +172,44 @@ export const userRoutes: ServerRoute[] = [
         const seriesId = isSeries
           ? String(
               m.series_id ||
+                m.movieId ||
                 (m.mediaId && String(m.mediaId) !== String(mediaId) ? m.mediaId : "") ||
                 ""
             ) || null
           : null;
+        const cleanTitle = stripEpisodeSuffix(m.title || m.name || "");
+        const episodeId = m.episodeId || m.episodeCardId || m.itemId || String(mediaId);
+        const playbackFileId = m.playbackFileId || String(mediaId);
         const normalizedMeta = isSeries
-          ? { ...m, is_series: 1, type: "series", ...(seriesId ? { series_id: seriesId } : {}) }
-          : m;
+          ? {
+              ...m,
+              is_series: 1,
+              type: "series",
+              ...(cleanTitle ? { title: cleanTitle, name: cleanTitle } : {}),
+              ...(seriesId ? { series_id: seriesId, movieId: seriesId } : {}),
+              ...(m.seasonId !== undefined && m.seasonId !== null ? { seasonId: String(m.seasonId) } : {}),
+              episodeId: String(episodeId),
+              playbackFileId: String(playbackFileId),
+            }
+          : {
+              ...m,
+              ...(cleanTitle ? { title: cleanTitle, name: cleanTitle } : {}),
+              movieId: String(m.movieId || mediaId),
+              playbackFileId: String(playbackFileId),
+            };
+
+        if (isSeries && seriesId && !completed) {
+          // Keep one canonical in-progress Continue Watching row per series (latest episode)
+          await UserProgress.destroy({
+            where: {
+              userId: userPayload.userId,
+              profileId,
+              seriesId,
+              completed: false,
+              mediaId: { [Op.ne]: String(mediaId) },
+            },
+          });
+        }
 
         await UserProgress.upsert({
           userId: userPayload.userId,
@@ -186,7 +222,7 @@ export const userRoutes: ServerRoute[] = [
           seasonId: m.seasonId !== undefined && m.seasonId !== null ? String(m.seasonId) : null,
           episodeNumber: m.series_number !== undefined ? Number(m.series_number) || null : null,
           duration: m.duration !== undefined ? Number(m.duration) || null : null,
-          title: m.title || m.name ? String(m.title || m.name).trim() : null,
+          title: cleanTitle || null,
           posterUrl: m.screenshot_uri ? String(m.screenshot_uri) : null,
           meta: normalizedMeta,
         });

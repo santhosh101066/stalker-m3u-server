@@ -255,7 +255,10 @@ class CarouselService {
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       const meta = (r.meta || {}) as Record<string, any>;
-      const title = String(meta.title || meta.name || "").trim();
+      const rawTitle = String(meta.title || meta.name || "").trim();
+      const title = rawTitle
+        .replace(/(?:\s*[-–—:]\s*(?:S\d+\s*)?(?:E|Ep|Episode)\s*\d+)+\s*$/i, "")
+        .trim();
       if (!title || CAM_PATTERN.test(title)) continue;
 
       const poster = resolvePosterUrl(meta.screenshot_uri);
