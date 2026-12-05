@@ -400,6 +400,34 @@ class AiChatService {
 
     const results: Array<{ source: string; title: string; summary: string }> = [];
 
+    // 0. SearXNG (local/self-hosted JSON search if running or SEARXNG_URL is set)
+    const searxngUrl = (process.env.SEARXNG_URL || "http://localhost:8888").replace(/\/+$/, "");
+    try {
+      const sxResp = await axios.get(`${searxngUrl}/search`, {
+        params: { q: query, format: "json", language: "en" },
+        timeout: 3000,
+      });
+      const sxResults: any[] = Array.isArray(sxResp.data?.results)
+        ? sxResp.data.results
+        : [];
+      for (const r of sxResults.slice(0, 4)) {
+        const title = String(r?.title || "").trim();
+        const summary = String(r?.content || "").replace(/\s+/g, " ").trim();
+        if (title && summary) {
+          results.push({
+            source: r?.engine ? `SearXNG (${r.engine})` : "SearXNG",
+            title: title.slice(0, 120),
+            summary: summary.slice(0, 380),
+          });
+        }
+      }
+      if (results.length > 0) {
+        return { query, count: results.length, results };
+      }
+    } catch {
+      // SearXNG not running / unreachable; fall through to DuckDuckGo / Wikipedia / IMDb
+    }
+
     // 1. DuckDuckGo Lite (fast HTML snippets when not rate-limited)
     try {
       const ddgResp = await axios.get("https://lite.duckduckgo.com/lite/", {
