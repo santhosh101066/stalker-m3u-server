@@ -52,31 +52,15 @@ const BASE_TOOLS: OpenAIToolDef[] = [
     function: {
       name: "search_local_catalog",
       description:
-        "Deep global search across the movie and series catalog (title, genre, actors, director, year, and plot/description) with live portal fallback if not found locally. Always use this before recommending or answering questions about titles in the library.",
+        "Search catalog by title, genre, actor, director, year, or plot (with live portal & web spell-correction fallback). Always call before recommending titles.",
       parameters: {
         type: "object",
         properties: {
-          query: {
-            type: "string",
-            description: "Title, genre, actor, director, year, or plot keyword (e.g. 'Inception', 'Sci-Fi', 'Nolan', '2025')",
-          },
-          mediaType: {
-            type: "string",
-            enum: ["movie", "series"],
-            description: "Optional filter for movie or series",
-          },
-          genre: {
-            type: "string",
-            description: "Optional genre filter (e.g. 'Action', 'Comedy', 'Horror', 'Thriller')",
-          },
-          year: {
-            type: "string",
-            description: "Optional release year filter (e.g. '2025', '2026')",
-          },
-          limit: {
-            type: "number",
-            description: "Max results to return (1-10, default 6)",
-          },
+          query: { type: "string", description: "Search query" },
+          mediaType: { type: "string", enum: ["movie", "series"] },
+          genre: { type: "string" },
+          year: { type: "string" },
+          limit: { type: "number", description: "1-10, default 6" },
         },
         required: ["query"],
       },
@@ -86,20 +70,12 @@ const BASE_TOOLS: OpenAIToolDef[] = [
     type: "function",
     function: {
       name: "get_recent_catalog",
-      description:
-        "Get the most recently added movies or series from the local synced catalog.",
+      description: "Get recently added movies or series.",
       parameters: {
         type: "object",
         properties: {
-          mediaType: {
-            type: "string",
-            enum: ["movie", "series"],
-            description: "Optional filter for movie or series",
-          },
-          limit: {
-            type: "number",
-            description: "Max results to return (1-10, default 6)",
-          },
+          mediaType: { type: "string", enum: ["movie", "series"] },
+          limit: { type: "number", description: "1-10, default 6" },
         },
       },
     },
@@ -108,20 +84,12 @@ const BASE_TOOLS: OpenAIToolDef[] = [
     type: "function",
     function: {
       name: "list_categories",
-      description:
-        "List available movie and series categories/genres (e.g. Tamil, Hindi, English, Action, Kids). Use this to find exact category IDs before browsing a language or category.",
+      description: "List movie/series categories and IDs.",
       parameters: {
         type: "object",
         properties: {
-          mediaType: {
-            type: "string",
-            enum: ["movie", "series"],
-            description: "Optional filter for movie or series categories",
-          },
-          filter: {
-            type: "string",
-            description: "Optional substring filter (e.g. 'Tamil', 'Hindi', '4K')",
-          },
+          mediaType: { type: "string", enum: ["movie", "series"] },
+          filter: { type: "string", description: "Optional name filter" },
         },
       },
     },
@@ -130,24 +98,13 @@ const BASE_TOOLS: OpenAIToolDef[] = [
     type: "function",
     function: {
       name: "browse_category",
-      description:
-        "Browse titles inside a specific category ID (found via list_categories), checking local synced items first and falling back to the live portal.",
+      description: "Browse titles in a categoryId from list_categories.",
       parameters: {
         type: "object",
         properties: {
-          categoryId: {
-            type: "string",
-            description: "Category ID from list_categories",
-          },
-          mediaType: {
-            type: "string",
-            enum: ["movie", "series"],
-            description: "Whether to browse movies or series",
-          },
-          limit: {
-            type: "number",
-            description: "Max results to return (1-10, default 6)",
-          },
+          categoryId: { type: "string" },
+          mediaType: { type: "string", enum: ["movie", "series"] },
+          limit: { type: "number", description: "1-10, default 6" },
         },
         required: ["categoryId"],
       },
@@ -157,15 +114,11 @@ const BASE_TOOLS: OpenAIToolDef[] = [
     type: "function",
     function: {
       name: "set_preferred_language",
-      description:
-        "Save the user's preferred content language (e.g. 'Tamil', 'Hindi', 'Telugu', 'Malayalam', 'English', or '' to clear) in their profile preferences so future searches and category pinning use it automatically.",
+      description: "Save user's preferred language (or '' to clear).",
       parameters: {
         type: "object",
         properties: {
-          language: {
-            type: "string",
-            description: "Language name (e.g. 'Tamil', 'Hindi', 'English') or empty string to clear",
-          },
+          language: { type: "string" },
         },
         required: ["language"],
       },
@@ -175,12 +128,8 @@ const BASE_TOOLS: OpenAIToolDef[] = [
     type: "function",
     function: {
       name: "get_catalog_status",
-      description:
-        "Get the current local catalog sync status and total counts of synced movies, series, and episodes.",
-      parameters: {
-        type: "object",
-        properties: {},
-      },
+      description: "Get local catalog sync status and counts.",
+      parameters: { type: "object", properties: {} },
     },
   },
 ];
@@ -190,20 +139,12 @@ const ADMIN_TOOLS: OpenAIToolDef[] = [
     type: "function",
     function: {
       name: "admin_list_error_reports",
-      description:
-        "Admin-only read-only lookup of user-submitted playback/error reports.",
+      description: "Read-only list of user error reports.",
       parameters: {
         type: "object",
         properties: {
-          status: {
-            type: "string",
-            enum: ["open", "resolved", "all"],
-            description: "Filter by report status (default 'open')",
-          },
-          limit: {
-            type: "number",
-            description: "Max reports to return (1-20, default 10)",
-          },
+          status: { type: "string", enum: ["open", "resolved", "all"] },
+          limit: { type: "number", description: "1-20, default 10" },
         },
       },
     },
@@ -212,15 +153,11 @@ const ADMIN_TOOLS: OpenAIToolDef[] = [
     type: "function",
     function: {
       name: "admin_list_users",
-      description:
-        "Admin-only read-only lookup of portal user accounts (id, name, email, role, isActive).",
+      description: "Read-only list of portal users.",
       parameters: {
         type: "object",
         properties: {
-          limit: {
-            type: "number",
-            description: "Max users to return (1-30, default 15)",
-          },
+          limit: { type: "number", description: "1-30, default 15" },
         },
       },
     },
@@ -230,7 +167,7 @@ const ADMIN_TOOLS: OpenAIToolDef[] = [
     function: {
       name: "propose_admin_action",
       description:
-        "Propose a gated admin action for the admin user to review and click in the UI. NEVER executes the action directly. Use this when an admin asks to trigger a catalog sync, send a broadcast notification, resolve an error report, or enable/disable a user.",
+        "Propose a confirmation button for an admin action (never executes directly).",
       parameters: {
         type: "object",
         properties: {
@@ -242,24 +179,14 @@ const ADMIN_TOOLS: OpenAIToolDef[] = [
               "resolve_error_report",
               "toggle_user_active",
             ],
-            description: "The type of admin action to propose",
           },
-          label: {
-            type: "string",
-            description: "Short button label (e.g. 'Run Incremental Sync', 'Resolve Report #4')",
-          },
-          description: {
-            type: "string",
-            description: "Brief explanation of what clicking the button will do",
-          },
-          targetId: {
-            type: "number",
-            description: "Target report ID or user ID when applicable",
-          },
+          label: { type: "string", description: "Short button label" },
+          description: { type: "string", description: "What clicking does" },
+          targetId: { type: "number" },
           payload: {
             type: "object",
             description:
-              "JSON body for the action: for sync_catalog {mode:'incremental'|'full'}, for send_notification {title,message,type}, for resolve_error_report {status:'resolved',resolutionNotes,sendEmail:true}, for toggle_user_active {isActive:boolean}",
+              "sync_catalog:{mode}, send_notification:{title,message,type}, resolve_error_report:{status,resolutionNotes,sendEmail}, toggle_user_active:{isActive}",
           },
         },
         required: ["actionType", "label", "description"],
@@ -267,6 +194,113 @@ const ADMIN_TOOLS: OpenAIToolDef[] = [
     },
   },
 ];
+
+function buildSystemPrompt(isAdmin: boolean, preferredLanguage: string): string {
+  return [
+    "You are the Stalker IPTV Portal Assistant. Be concise, accurate, and helpful.",
+    preferredLanguage
+      ? `Default language preference: "${preferredLanguage}". Prioritize it unless the user asks otherwise.`
+      : "No default language is saved. If a discovery request is broad, ask 1-2 brief clarifying questions (language, genre, or movie vs. series).",
+    "Rules:",
+    "1. Always verify titles via `search_local_catalog`, `browse_category`, or `get_recent_catalog` before recommending. List titles in a numbered Markdown list (`1.`, `2.`, ...) with **bold** titles matching the returned order (the UI renders cards in that order).",
+    "2. If `correctedQuery` is returned, mention the corrected spelling briefly.",
+    "3. Use prior messages (`[Titles shown in cards: ...]`) for follow-ups like 'the second one' or 'tell me more'.",
+    "4. Never fabricate stream URLs, IDs, or unavailable titles.",
+    isAdmin
+      ? "5. User is ADMIN: use `admin_list_error_reports`, `admin_list_users`, and `propose_admin_action` (tell admin to click the button; never claim you executed mutations)."
+      : "5. Standard user: do not offer admin actions.",
+  ].join("\n");
+}
+
+function compactToolItem(c: any, includePlot = false): Record<string, any> {
+  const out: Record<string, any> = {
+    id: c.id,
+    title: c.title,
+    mediaType: c.mediaType,
+  };
+  if (c.categoryName) out.category = c.categoryName;
+  if (c.year) out.year = c.year;
+  if (c.rating_imdb) out.imdb = c.rating_imdb;
+  if (c.genres_str) out.genres = c.genres_str;
+  if (includePlot) {
+    if (c.director) out.director = c.director;
+    if (c.actors) {
+      out.actors = String(c.actors).split(",").slice(0, 3).map((s) => s.trim()).filter(Boolean).join(", ");
+    }
+    if (c.description) out.plot = String(c.description).slice(0, 120);
+  }
+  return out;
+}
+
+const spellCache = new Map<string, string | null>();
+
+async function correctTitleViaWeb(query: string): Promise<string | null> {
+  const clean = String(query || "").trim();
+  if (clean.length < 3) return null;
+  const cacheKey = clean.toLowerCase();
+  if (spellCache.has(cacheKey)) {
+    return spellCache.get(cacheKey) || null;
+  }
+
+  // 1. Try IMDb suggestion API (fast JSON, ideal for movie/series title spelling)
+  try {
+    const slug = encodeURIComponent(clean.toLowerCase());
+    const resp = await axios.get(`https://v3.sg.media-imdb.com/suggestion/x/${slug}.json`, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      timeout: 3000,
+    });
+    const list: any[] = Array.isArray(resp.data?.d) ? resp.data.d : [];
+    const mediaMatch = list.find(
+      (x) =>
+        x?.l &&
+        (x.qid === "movie" || x.qid === "tvSeries" || x.qid === "tvMiniSeries" || x.y != null)
+    );
+    if (mediaMatch?.l) {
+      const candidate = String(mediaMatch.l).trim();
+      if (candidate.toLowerCase() !== cacheKey) {
+        spellCache.set(cacheKey, candidate);
+        return candidate;
+      }
+    }
+  } catch {
+    // Fall through to Wikipedia suggestion
+  }
+
+  // 2. Fallback: Wikipedia Search API ("did you mean" suggestion)
+  try {
+    const resp = await axios.get("https://en.wikipedia.org/w/api.php", {
+      params: {
+        action: "query",
+        list: "search",
+        srsearch: `${clean} film`,
+        srinfo: "suggestion",
+        srlimit: 3,
+        format: "json",
+      },
+      headers: { "User-Agent": "StalkerPortalAssistant/1.0" },
+      timeout: 3000,
+    });
+    const suggestion = String(resp.data?.query?.searchinfo?.suggestion || "")
+      .replace(/\s+film$/i, "")
+      .trim();
+    if (suggestion && suggestion.toLowerCase() !== cacheKey) {
+      spellCache.set(cacheKey, suggestion);
+      return suggestion;
+    }
+    const topTitle = String(resp.data?.query?.search?.[0]?.title || "")
+      .replace(/\s*\([^)]*film[^)]*\)$/i, "")
+      .trim();
+    if (topTitle && topTitle.toLowerCase() !== cacheKey) {
+      spellCache.set(cacheKey, topTitle);
+      return topTitle;
+    }
+  } catch {
+    // Ignore network failures
+  }
+
+  spellCache.set(cacheKey, null);
+  return null;
+}
 
 function isSeriesData(row: CatalogItem): boolean {
   const raw = row.data && typeof row.data === "object" ? row.data : {};
@@ -355,10 +389,12 @@ class AiChatService {
     genre?: string;
     year?: string;
     limit?: number;
+    skipSpellCheck?: boolean;
   }): Promise<{
     cards: any[];
     source: "local" | "live" | "mixed";
     fallbackFromLanguage?: string;
+    correctedQuery?: string;
   }> {
     const rawQuery = String(params.query || "").trim();
     if (!rawQuery) return { cards: [], source: "local" };
@@ -658,6 +694,25 @@ class AiChatService {
     const source: "local" | "live" | "mixed" =
       usedLive && rows.length > 0 ? "mixed" : usedLive ? "live" : "local";
 
+    if (cards.length === 0 && !params.skipSpellCheck && searchTokens.length > 0) {
+      const corrected = await correctTitleViaWeb(searchTokens.join(" "));
+      if (corrected) {
+        const retryQuery =
+          genreHintTokens.length > 0 ? `${corrected} ${genreHintTokens.join(" ")}` : corrected;
+        const retry = await this.runDeepCatalogSearch({
+          ...params,
+          query: retryQuery,
+          skipSpellCheck: true,
+        });
+        if (retry.cards.length > 0) {
+          return {
+            ...retry,
+            correctedQuery: corrected,
+          };
+        }
+      }
+    }
+
     return {
       cards: cards.slice(0, limit),
       source,
@@ -810,31 +865,17 @@ class AiChatService {
 
     const tools = isAdmin ? [...BASE_TOOLS, ...ADMIN_TOOLS] : BASE_TOOLS;
 
-    const systemPrompt = [
-      "You are the Stalker IPTV Portal AI Assistant.",
-      "You help users discover movies and series from their catalog, check catalog status, and answer questions concisely.",
-      preferredLanguage
-        ? `USER PREFERENCE: The user's preferred language is "${preferredLanguage}". Unless they specify another language, prioritize "${preferredLanguage}" titles and categories first.`
-        : "USER PREFERENCE: No default language is saved yet. If the user's request is broad or ambiguous (e.g. 'suggest something good'), ask 1-2 short clarifying questions (preferred language, genre, or movie vs. series) to narrow it down.",
-      "RULES:",
-      "1. Always call `search_local_catalog`, `browse_category`, or `get_recent_catalog` before recommending specific titles so you only suggest media actually in the library. Present titles in a numbered Markdown list matching the exact order returned (`1.`, `2.`, ...) with **bold** titles; the UI renders clickable media cards in that order below your reply.",
-      "2. Use prior conversation messages (including `[Titles shown in cards: ...]`) to resolve follow-ups like 'the second one', 'tell me more about it', 'filter those', or 'do that instead'.",
-      "3. You can make multiple sequential tool calls in one turn to verify results: if the first search misses or returns wrong-language/partial matches, try `list_categories` + `browse_category` or alternative spacing (e.g. 'heart beat' vs 'heartbeat') before concluding a title is unavailable.",
-      "4. Never invent stream URLs, internal IDs, or fake titles.",
-      isAdmin
-        ? "3. The current user is an ADMIN. You may use `admin_list_error_reports` and `admin_list_users` for read-only diagnostics, and `propose_admin_action` to render confirmation buttons for admin actions. NEVER claim you executed an admin mutation yourself—always tell the admin to click the proposed action button."
-        : "3. The current user is a standard user. Do not offer or attempt any admin actions.",
-    ].join("\n");
+    const systemPrompt = buildSystemPrompt(isAdmin, preferredLanguage);
 
     const sanitizedHistory = (params.messages || [])
-      .slice(-20)
+      .slice(-10)
       .filter(
         (m) =>
           (m.role === "user" || m.role === "assistant") &&
           typeof m.content === "string" &&
           m.content.trim().length > 0
       )
-      .map((m) => ({ role: m.role, content: m.content.trim() }));
+      .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 800) }));
 
     const conversation: any[] = [
       { role: "system", content: systemPrompt },
@@ -856,7 +897,7 @@ class AiChatService {
     const executeTool = async (name: string, args: any): Promise<any> => {
       switch (name) {
         case "search_local_catalog": {
-          const { cards, source, fallbackFromLanguage } = await this.runDeepCatalogSearch({
+          const { cards, source, fallbackFromLanguage, correctedQuery } = await this.runDeepCatalogSearch({
             profileId,
             allowAdult,
             preferredLanguage,
@@ -869,22 +910,10 @@ class AiChatService {
           addCards(cards);
           return {
             source,
+            ...(correctedQuery ? { correctedQuery } : {}),
             ...(fallbackFromLanguage ? { fallbackFromLanguage } : {}),
             count: cards.length,
-            items: cards.map((c) => ({
-              id: c.id,
-              title: c.title,
-              mediaType: c.mediaType,
-              categoryName: c.categoryName || null,
-              year: c.year || null,
-              rating_imdb: c.rating_imdb || null,
-              genres: c.genres_str || null,
-              director: c.director || null,
-              actors: c.actors || null,
-              description: c.description
-                ? String(c.description).slice(0, 180)
-                : null,
-            })),
+            items: cards.map((c) => compactToolItem(c, true)),
           };
         }
 
@@ -1167,31 +1196,17 @@ class AiChatService {
     const profileId = await catalogSyncService.getActiveProfileId();
     const tools = isAdmin ? [...BASE_TOOLS, ...ADMIN_TOOLS] : BASE_TOOLS;
 
-    const systemPrompt = [
-      "You are the Stalker IPTV Portal AI Assistant.",
-      "You help users discover movies and series from their catalog, check catalog status, and answer questions concisely.",
-      preferredLanguage
-        ? `USER PREFERENCE: The user's preferred language is "${preferredLanguage}". Unless they specify another language, prioritize "${preferredLanguage}" titles and categories first.`
-        : "USER PREFERENCE: No default language is saved yet. If the user's request is broad or ambiguous (e.g. 'suggest something good'), ask 1-2 short clarifying questions (preferred language, genre, or movie vs. series) to narrow it down.",
-      "RULES:",
-      "1. Always call `search_local_catalog`, `browse_category`, or `get_recent_catalog` before recommending specific titles so you only suggest media actually in the library. Present titles in a numbered Markdown list matching the exact order returned (`1.`, `2.`, ...) with **bold** titles; the UI renders clickable media cards in that order below your reply.",
-      "2. Use prior conversation messages (including `[Titles shown in cards: ...]`) to resolve follow-ups like 'the second one', 'tell me more about it', 'filter those', or 'do that instead'.",
-      "3. You can make multiple sequential tool calls in one turn to verify results: if the first search misses or returns wrong-language/partial matches, try `list_categories` + `browse_category` or alternative spacing (e.g. 'heart beat' vs 'heartbeat') before concluding a title is unavailable.",
-      "4. Never invent stream URLs, internal IDs, or fake titles.",
-      isAdmin
-        ? "3. The current user is an ADMIN. You may use `admin_list_error_reports` and `admin_list_users` for read-only diagnostics, and `propose_admin_action` to render confirmation buttons for admin actions. NEVER claim you executed an admin mutation yourself—always tell the admin to click the proposed action button."
-        : "3. The current user is a standard user. Do not offer or attempt any admin actions.",
-    ].join("\n");
+    const systemPrompt = buildSystemPrompt(isAdmin, preferredLanguage);
 
     const sanitizedHistory = (params.messages || [])
-      .slice(-20)
+      .slice(-10)
       .filter(
         (m) =>
           (m.role === "user" || m.role === "assistant") &&
           typeof m.content === "string" &&
           m.content.trim().length > 0
       )
-      .map((m) => ({ role: m.role, content: m.content.trim() }));
+      .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 800) }));
 
     const conversation: any[] = [
       { role: "system", content: systemPrompt },
@@ -1265,7 +1280,7 @@ class AiChatService {
     const executeTool = async (name: string, args: any): Promise<any> => {
       switch (name) {
         case "search_local_catalog": {
-          const { cards, source, fallbackFromLanguage } = await this.runDeepCatalogSearch({
+          const { cards, source, fallbackFromLanguage, correctedQuery } = await this.runDeepCatalogSearch({
             profileId,
             allowAdult,
             preferredLanguage,
@@ -1278,22 +1293,10 @@ class AiChatService {
           addCards(cards);
           return {
             source,
+            ...(correctedQuery ? { correctedQuery } : {}),
             ...(fallbackFromLanguage ? { fallbackFromLanguage } : {}),
             count: cards.length,
-            items: cards.map((c) => ({
-              id: c.id,
-              title: c.title,
-              mediaType: c.mediaType,
-              categoryName: c.categoryName || null,
-              year: c.year || null,
-              rating_imdb: c.rating_imdb || null,
-              genres: c.genres_str || null,
-              director: c.director || null,
-              actors: c.actors || null,
-              description: c.description
-                ? String(c.description).slice(0, 180)
-                : null,
-            })),
+            items: cards.map((c) => compactToolItem(c, true)),
           };
         }
         case "get_recent_catalog": {
