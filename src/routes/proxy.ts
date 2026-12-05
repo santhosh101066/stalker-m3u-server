@@ -1,17 +1,8 @@
-import { ServerRoute, Request, ResponseToolkit } from "@hapi/hapi";
+import { ServerRoute } from "@hapi/hapi";
 import { httpClient } from "@/utils/httpClient";
 import http from "http";
-import https, { RequestOptions } from "https";
-import { initialConfig } from "@/config/server";
 import { logger } from "@/utils/logger";
-
-function assertHttpUrl(raw: string) {
-  const u = new URL(raw);
-  if (u.protocol !== "http:" && u.protocol !== "https:") {
-    throw new Error("Only http/https URLs are allowed");
-  }
-  return u;
-}
+import { assertSafeHttpUrl } from "@/utils/urlGuard";
 
 export function getProxiedUrl(url: string, referer?: string): string {
   const b64url = Buffer.from(url).toString("base64");
@@ -28,6 +19,7 @@ export async function handleProxyStream(
   decodedUrl: string,
   referer?: string,
 ) {
+  await assertSafeHttpUrl(decodedUrl);
   const requestHeaders: Record<string, string | undefined> = {
     Referer: referer,
     "User-Agent": "VLC/3.0.16 LibVLC/3.0.16",
@@ -75,6 +67,7 @@ export async function handleProxyStream(
   hapiResponse.header("Access-Control-Allow-Origin", "*");
   hapiResponse.header("Access-Control-Allow-Methods", "GET, OPTIONS");
   hapiResponse.header("Access-Control-Allow-Headers", "Content-Type, Range");
+  hapiResponse.header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
   hapiResponse.header("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   hapiResponse.header("Pragma", "no-cache");
   hapiResponse.header("Expires", "0");
@@ -127,7 +120,7 @@ export const proxy: ServerRoute[] = [
           ? Buffer.from(ref, "base64").toString("utf-8")
           : undefined;
 
-        const playlistUrl = assertHttpUrl(decodedUrl).href;
+        const playlistUrl = (await assertSafeHttpUrl(decodedUrl)).href;
         logger.info(`[SmartProxy] Proxying URL: ${playlistUrl} (ref: ${referer || "none"})`);
 
         const u = new URL(playlistUrl);
@@ -159,37 +152,62 @@ export const proxy: ServerRoute[] = [
           Accept: "*/*",
         };
         if (referer) headers["Referer"] = referer;
-
-        try {
-          const headRes = await httpClient.head(playlistUrl, { headers, timeout: 5000 });
-          const contentType = headRes.headers["content-type"] || "";
-
-          if (
-            contentType.includes("video/") ||
-            contentType.includes("application/octet-stream")
-          ) {
-            console.log(
-              `[SmartProxy] Detected binary content (${contentType}), streaming directly.`,
-            );
-            return await handleProxyStream(request, h, playlistUrl, referer);
-          }
-        } catch (headErr: any) {
-          logger.warn(
-            `[SmartProxy] HEAD check skipped for ${playlistUrl}: ${headErr?.message || headErr}`,
-          );
-        }
+        if (request.headers.range) headers["Range"] = request.headers.range;
 
         let resp: any;
         let lastErr: any;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            resp = await httpClient.get<string>(playlistUrl, {
-              responseType: "text",
+            resp = await httpClient.get(playlistUrl, {
+              responseType: "stream",
               headers,
               timeout: 15000,
+              validateStatus: () => true,
             });
+            const ct = (resp?.headers?.["content-type"] || "").toLowerCase();
+            if (
+              resp &&
+              resp.status >= 200 &&
+              resp.status < 300 &&
+              (ct.includes("video/") || ct.includes("application/octet-stream"))
+            ) {
+              const stream = resp.data as http.IncomingMessage;
+              request.raw.req.on("close", () => {
+                if (stream && !stream.destroyed) stream.destroy();
+              });
+              const hapiResp = h.response(stream).code(resp.status);
+              for (const [key, value] of Object.entries(resp.headers)) {
+                if (
+                  value &&
+                  [
+                    "content-type",
+                    "content-length",
+                    "accept-ranges",
+                    "content-range",
+                    "date",
+                    "last-modified",
+                    "etag",
+                  ].includes(key.toLowerCase())
+                ) {
+                  hapiResp.header(key, String(value));
+                }
+              }
+              hapiResp.header("Access-Control-Allow-Origin", "*");
+              hapiResp.header("Access-Control-Allow-Methods", "GET, OPTIONS");
+              hapiResp.header("Access-Control-Allow-Headers", "Content-Type, Range");
+              hapiResp.header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
+              return hapiResp;
+            }
             if (resp && resp.status >= 200 && resp.status < 300) {
+              const chunks: Buffer[] = [];
+              for await (const chunk of resp.data) {
+                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              }
+              resp.data = Buffer.concat(chunks).toString("utf-8");
               break;
+            }
+            if (resp?.data && typeof resp.data.destroy === "function") {
+              resp.data.destroy();
             }
             if (resp && resp.status === 404 && attempt < 2) {
               console.warn(
@@ -202,7 +220,6 @@ export const proxy: ServerRoute[] = [
               console.warn(
                 `[SmartProxy] 403 Forbidden for ${playlistUrl} with Referer=${referer || "none"}. Retrying with direct headers...`
               );
-              // Retry with basic VLC User-Agent and no Referer
               resp = await httpClient.get<string>(playlistUrl, {
                 responseType: "text",
                 headers: { "User-Agent": "VLC/3.0.18" },

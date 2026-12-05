@@ -1,5 +1,5 @@
 import { ServerRoute } from "@hapi/hapi";
-import { spawn, exec, ChildProcess } from "child_process";
+import { spawn, execFile, ChildProcess } from "child_process";
 import { promisify } from "util";
 import NodeCache from "node-cache";
 import { logger } from "@/utils/logger";
@@ -8,11 +8,24 @@ import path from "path";
 import crypto from "crypto";
 
 import { appConfig } from "@/config/server";
+import { assertSafeHttpUrl } from "@/utils/urlGuard";
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 // Cache ffprobe metadata for 6 hours
 const metadataCache = new NodeCache({ stdTTL: 21600, checkperiod: 600 });
+// Cache extracted WebVTT subtitles for 30 minutes
+const subtitleCache = new NodeCache({ stdTTL: 1800, checkperiod: 300 });
+
+const BITMAP_SUBTITLE_CODECS = new Set([
+  "hdmv_pgs_subtitle",
+  "pgssub",
+  "dvd_subtitle",
+  "dvdsub",
+  "dvb_subtitle",
+  "dvbsub",
+  "xsub",
+]);
 
 const SEGMENT_DURATION = 6; // seconds per HLS segment
 
@@ -65,21 +78,23 @@ setInterval(() => {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function assertHttpUrl(raw: string) {
-  const u = new URL(raw);
-  if (u.protocol !== "http:" && u.protocol !== "https:")
-    throw new Error("Only http/https URLs are allowed");
-  return u;
-}
-
 async function probeMetadata(url: string): Promise<MediaMetadata> {
   const cached = metadataCache.get<MediaMetadata>(url);
   if (cached) return cached;
 
   logger.info(`[HLS] Probing: ${url}`);
-  const proxyFlag = appConfig.proxy.httpProxy ? `-http_proxy "${appConfig.proxy.httpProxy}" ` : "";
-  const cmd = `ffprobe ${proxyFlag}-user_agent "VLC/3.0.16 LibVLC/3.0.16" -probesize 5000000 -analyzeduration 2000000 -v quiet -print_format json -show_format -show_streams "${url}"`;
-  const { stdout } = await execAsync(cmd, { timeout: 15_000 });
+  const ffprobeArgs = [
+    ...(appConfig.proxy.httpProxy ? ["-http_proxy", appConfig.proxy.httpProxy] : []),
+    "-user_agent", "VLC/3.0.16 LibVLC/3.0.16",
+    "-probesize", "5000000",
+    "-analyzeduration", "2000000",
+    "-v", "quiet",
+    "-print_format", "json",
+    "-show_format",
+    "-show_streams",
+    url,
+  ];
+  const { stdout } = await execFileAsync("ffprobe", ffprobeArgs, { timeout: 15_000 });
   const data = JSON.parse(stdout);
 
   const duration = parseFloat(data.format?.duration || "0");
@@ -95,7 +110,12 @@ async function probeMetadata(url: string): Promise<MediaMetadata> {
       title: s.tags?.title || s.tags?.TITLE || s.tags?.name || s.tags?.NAME,
     };
     if (t.codec_type === "audio") audio.push(t);
-    else if (t.codec_type === "subtitle") subtitles.push(t);
+    else if (
+      t.codec_type === "subtitle" &&
+      !BITMAP_SUBTITLE_CODECS.has(t.codec_name.toLowerCase())
+    ) {
+      subtitles.push(t);
+    }
   });
 
   const meta: MediaMetadata = { duration, audio, subtitles };
@@ -318,7 +338,12 @@ async function waitForFile(
   let elapsed = 0;
   let currentExpected = expectedStartSeg;
   while (elapsed < timeoutMs) {
-    if (fs.existsSync(filePath)) return "ready";
+    try {
+      await fs.promises.access(filePath);
+      return "ready";
+    } catch {
+      // file not written yet
+    }
 
     // Early-exit check if the FFmpeg process was replaced
     if (session && currentExpected !== undefined) {
@@ -355,7 +380,7 @@ export const hlsRoutes: ServerRoute[] = [
       if (!url) return h.response({ error: "Missing url" }).code(400);
       try {
         const raw = Buffer.from(url, "base64").toString("utf-8");
-        assertHttpUrl(raw);
+        await assertSafeHttpUrl(raw);
         return h.response(await probeMetadata(raw));
       } catch (e: any) {
         logger.error(`[HLS] /media/info error: ${e.message}`);
@@ -374,7 +399,7 @@ export const hlsRoutes: ServerRoute[] = [
 
       try {
         const raw = Buffer.from(url, "base64").toString("utf-8");
-        assertHttpUrl(raw);
+        await assertSafeHttpUrl(raw);
 
         const sessionId = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
         const sessionDir = path.join(process.cwd(), "temp", "hls", sessionId);
@@ -422,6 +447,9 @@ export const hlsRoutes: ServerRoute[] = [
     path: "/api/media/hls/session/{sessionId}/{file}",
     handler: async (request, h) => {
       const { sessionId, file } = request.params as { sessionId: string; file: string };
+      if (!/^[a-f0-9]{16}$/.test(sessionId) || path.basename(file) !== file) {
+        return h.response("Forbidden").code(403);
+      }
       const sessionDir = path.join(process.cwd(), "temp", "hls", sessionId);
 
       const session = activeSessions.get(sessionId);
@@ -547,9 +575,6 @@ export const hlsRoutes: ServerRoute[] = [
           logger.warn(`[HLS] Timeout waiting for ${file}`);
           return h.response("Segment not ready").code(503);
         } else if (status === "abandoned") {
-          // The request was abandoned because a new seek process was spawned.
-          // We return an empty 200 instantly so the player receives a successful response
-          // and does not trigger error-recovery retries for the old position.
           logger.info(`[HLS] Stale request for ${file} abandoned (FFmpeg moved). Returning empty 200.`);
           return h.response(Buffer.alloc(0))
             .type("video/mp2t")
@@ -573,11 +598,23 @@ export const hlsRoutes: ServerRoute[] = [
     handler: async (request, h) => {
       const { url, track } = request.query as { url?: string; track?: string };
       if (!url || track === undefined) return h.response("Missing params").code(400);
-
       try {
         const raw = Buffer.from(url, "base64").toString("utf-8");
-        assertHttpUrl(raw);
+        await assertSafeHttpUrl(raw);
         const idx = parseInt(track, 10);
+        if (!Number.isInteger(idx) || idx < 0) {
+          return h.response("Invalid track index").code(400);
+        }
+
+        const cacheKey = `${raw}::${idx}`;
+        const cachedVtt = subtitleCache.get<string>(cacheKey);
+        if (cachedVtt !== undefined) {
+          return h
+            .response(cachedVtt)
+            .type("text/vtt")
+            .header("Access-Control-Allow-Origin", "*");
+        }
+
         const args = [
           ...(appConfig.proxy.httpProxy ? ["-http_proxy", appConfig.proxy.httpProxy] : []),
           "-user_agent", "VLC/3.0.16 LibVLC/3.0.16",
@@ -586,10 +623,42 @@ export const hlsRoutes: ServerRoute[] = [
           "-f", "webvtt",
           "pipe:1",
         ];
-        const proc = spawn("ffmpeg", args);
-        request.raw.req.on("close", () => { if (!proc.killed) proc.kill("SIGKILL"); });
-        proc.stderr.on("data", () => {});
-        return h.response(proc.stdout).type("text/vtt").header("Access-Control-Allow-Origin", "*");
+
+        const vttText = await new Promise<string>((resolve, reject) => {
+          const proc = spawn("ffmpeg", args);
+          const chunks: Buffer[] = [];
+          const errChunks: Buffer[] = [];
+
+          const onClose = () => {
+            if (!proc.killed) proc.kill("SIGKILL");
+          };
+          request.raw.req.on("close", onClose);
+
+          proc.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+          proc.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+          proc.on("error", (err) => {
+            request.raw.req.off("close", onClose);
+            reject(err);
+          });
+          proc.on("close", (code) => {
+            request.raw.req.off("close", onClose);
+            const output = Buffer.concat(chunks).toString("utf-8");
+            if (code !== 0 && !output.trim()) {
+              const errMsg = Buffer.concat(errChunks).toString("utf-8").slice(-300);
+              reject(new Error(`ffmpeg exited ${code}: ${errMsg}`));
+            } else {
+              resolve(output);
+            }
+          });
+        });
+
+        if (vttText.trim()) {
+          subtitleCache.set(cacheKey, vttText);
+        }
+        return h
+          .response(vttText)
+          .type("text/vtt")
+          .header("Access-Control-Allow-Origin", "*");
       } catch (e: any) {
         logger.error(`[HLS] subtitle error: ${e.message}`);
         return h.response("Failed").code(500);

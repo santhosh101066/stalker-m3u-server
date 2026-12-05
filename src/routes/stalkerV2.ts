@@ -74,39 +74,48 @@ const isAdultGroup = (group: any): boolean => {
   );
 };
 
-const getAllowedGroupsForUser = async (request: any): Promise<string[] | null> => {
-  try {
-    const userPayload = authCheck(request);
-    if (userPayload && userPayload.userId) {
-      const user = await User.findByPk(userPayload.userId);
-      if (user && user.preferences && Array.isArray(user.preferences.groups)) {
-        return user.preferences.groups;
-      }
-    }
-  } catch (error) {
-    console.error("Error in getAllowedGroupsForUser:", error);
-  }
-  return null;
-};
+interface UserAccess {
+  allowedGroups: string[] | null;
+  allowAdult: boolean;
+}
 
-const getUserAdultAccess = async (request: any): Promise<boolean> => {
+const getUserAccess = async (request: any): Promise<UserAccess> => {
+  if (request?.plugins?._userAccess) {
+    return request.plugins._userAccess as UserAccess;
+  }
+
+  let access: UserAccess = { allowedGroups: null, allowAdult: false };
   try {
-    const userPayload = authCheck(request);
+    const userPayload = request?.plugins?.user || authCheck(request);
     if (userPayload && userPayload.userId) {
       const user = await User.findByPk(userPayload.userId);
       if (user) {
-        // Query database on every API hit: allowAdult must be explicitly true to grant access
-        if (user.preferences?.allowAdult === true) {
-          return true;
-        }
-        return false;
+        access = {
+          allowedGroups: Array.isArray(user.preferences?.groups)
+            ? user.preferences.groups
+            : null,
+          allowAdult: user.preferences?.allowAdult === true,
+        };
       }
     }
   } catch (error) {
-    console.error("Error in getUserAdultAccess:", error);
+    console.error("Error in getUserAccess:", error);
   }
 
-  // Fallback to active profile config or initialConfig
+  if (request?.plugins) {
+    request.plugins._userAccess = access;
+  }
+  return access;
+};
+
+const getAllowedGroupsForUser = async (request: any): Promise<string[] | null> => {
+  const { allowedGroups } = await getUserAccess(request);
+  return allowedGroups;
+};
+
+const getUserAdultAccess = async (request: any): Promise<boolean> => {
+  const { allowAdult } = await getUserAccess(request);
+  if (allowAdult) return true;
   try {
     const activeProfile = await ConfigProfile.findOne({
       where: { isActive: true },
@@ -119,7 +128,6 @@ const getUserAdultAccess = async (request: any): Promise<boolean> => {
   }
   return initialConfig.playCensored;
 };
-
 // Generates dynamic deterministic keys for parameters
 const generateCacheKey = (type: string, queryParams: any): string => {
   const sortedString = JSON.stringify(

@@ -134,7 +134,12 @@ const init = async () => {
       // uploaded via the app are accessible in Docker (where public/ != data/uploads/).
       if (param.startsWith("uploads/")) {
         const uploadFile = param.slice("uploads/".length);
-        return h.file(path.join(uploadDir, uploadFile));
+        const resolvedUploadDir = path.resolve(uploadDir);
+        const targetPath = path.resolve(resolvedUploadDir, uploadFile);
+        if (!targetPath.startsWith(resolvedUploadDir + path.sep)) {
+          return h.response({ error: "Forbidden" }).code(403);
+        }
+        return h.file(targetPath);
       }
 
       const filePath = path.join(
