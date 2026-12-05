@@ -400,7 +400,53 @@ class AiChatService {
 
     const results: Array<{ source: string; title: string; summary: string }> = [];
 
-    // 1. Wikipedia search + summary extract
+    // 1. DuckDuckGo Lite (fast HTML snippets when not rate-limited)
+    try {
+      const ddgResp = await axios.get("https://lite.duckduckgo.com/lite/", {
+        params: { q: query },
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        timeout: 4500,
+      });
+      const html = typeof ddgResp.data === "string" ? ddgResp.data : "";
+      if (ddgResp.status === 200 && html && !/anomaly|captcha/i.test(html)) {
+        const links = Array.from(
+          html.matchAll(/class=['"]result-link['"][^>]*>([\s\S]*?)<\/a>/gi)
+        );
+        const snippets = Array.from(
+          html.matchAll(/class=['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/gi)
+        );
+        const stripHtml = (s: string) =>
+          s
+            .replace(/<[^>]+>/g, " ")
+            .replace(/&amp;/g, "&")
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/\s+/g, " ")
+            .trim();
+        for (let i = 0; i < Math.min(3, links.length); i++) {
+          const title = stripHtml(links[i]?.[1] || "");
+          const summary = stripHtml(snippets[i]?.[1] || "");
+          if (title && summary) {
+            results.push({
+              source: "Web",
+              title: title.slice(0, 120),
+              summary: summary.slice(0, 350),
+            });
+          }
+        }
+      }
+    } catch {
+      // Fall through to Wikipedia / IMDb
+    }
+
+    // 2. Wikipedia search + summary extract
     try {
       const searchResp = await axios.get("https://en.wikipedia.org/w/api.php", {
         params: {
