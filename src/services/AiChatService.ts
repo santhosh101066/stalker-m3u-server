@@ -251,6 +251,17 @@ function compactToolItem(c: any, includePlot = false): Record<string, any> {
   return out;
 }
 
+const ADULT_CONTENT_PATTERN = /\b(adult|xxx|18\+|porn|erotic|nsfw|hentai|softcore)\b/i;
+
+function isAdultCardOrTitle(item: any, categoryName = ""): boolean {
+  if (!item) return false;
+  if (item.isAdult === true || item.censored == 1 || String(item.censored) === "1") {
+    return true;
+  }
+  const text = `${item.title || item.name || ""} ${item.genres_str || ""} ${categoryName}`;
+  return ADULT_CONTENT_PATTERN.test(text);
+}
+
 const spellCache = new Map<string, string | null>();
 
 async function correctTitleViaWeb(query: string): Promise<string | null> {
@@ -398,6 +409,9 @@ class AiChatService {
   private async runWebSearch(rawQuery: string) {
     const query = String(rawQuery || "").trim();
     if (!query) return { results: [] };
+    if (ADULT_CONTENT_PATTERN.test(query)) {
+      return { query, count: 0, results: [] };
+    }
 
     const results: Array<{ source: string; title: string; summary: string }> = [];
 
@@ -405,7 +419,7 @@ class AiChatService {
     const searxngUrl = (process.env.SEARXNG_URL || "http://192.168.0.102:8888").replace(/\/+$/, "");
     try {
       const sxResp = await axios.get(`${searxngUrl}/search`, {
-        params: { q: query, format: "json", language: "en" },
+        params: { q: query, format: "json", language: "en", safesearch: "2" },
         timeout: 4500,
         validateStatus: () => true,
       });
@@ -423,7 +437,7 @@ class AiChatService {
         }
       } else {
         const htmlResp = await axios.get(`${searxngUrl}/search`, {
-          params: { q: query, language: "en" },
+          params: { q: query, language: "en", safesearch: "2" },
           headers: { "User-Agent": "Mozilla/5.0" },
           timeout: 4500,
         });
@@ -611,8 +625,13 @@ class AiChatService {
     const movieGenresLoaded = genres.some((g) => g.type === "movie");
     const seriesGenresLoaded = genres.some((g) => g.type === "series");
     const genreMap = new Map<string, string>();
+    const adultCategoryIds = new Set<string>();
     for (const g of genres) {
-      genreMap.set(String(g.id), String(g.title || ""));
+      const title = String(g.title || "");
+      genreMap.set(String(g.id), title);
+      if (ADULT_CONTENT_PATTERN.test(title)) {
+        adultCategoryIds.add(String(g.id));
+      }
     }
 
     const allTokens = rawQuery
@@ -684,6 +703,12 @@ class AiChatService {
     const cardMap = new Map<string, any>();
     const pushCard = (card: any) => {
       const catName = genreMap.get(String(card.category_id ?? "")) || "";
+      if (
+        adultCategoryIds.has(String(card.category_id ?? "")) ||
+        isAdultCardOrTitle(card, catName)
+      ) {
+        return;
+      }
       const enriched = { ...card, categoryName: catName || card.categoryName || "" };
       const key = String(enriched.id);
       if (!cardMap.has(key)) {
@@ -948,6 +973,7 @@ class AiChatService {
       where.type = { [Op.in]: ["movie", "series"] };
     }
     let rows = await Genre.findAll({ where, order: [["title", "ASC"]] });
+    rows = rows.filter((r) => !ADULT_CONTENT_PATTERN.test(String(r.title || "")));
     if (params.filter) {
       const f = String(params.filter).toLowerCase();
       rows = rows.filter((r) => String(r.title || "").toLowerCase().includes(f));
@@ -1075,7 +1101,7 @@ class AiChatService {
     const model = this.getModel();
     const isAdmin = params.role === "admin";
     const dbUser = await User.findByPk(params.userId);
-    const allowAdult = Boolean(dbUser?.preferences?.allowAdult);
+    const allowAdult = false;
     const preferredLanguage = String(dbUser?.preferences?.preferredLanguage || "").trim();
     const profileId = await catalogSyncService.getActiveProfileId();
 
@@ -1144,7 +1170,7 @@ class AiChatService {
             order: [["addedOrder", "DESC"]],
             limit: args?.mediaType ? limit * 4 : limit,
           });
-          let cards = rows.map(formatCatalogCard);
+          let cards = rows.map(formatCatalogCard).filter((c) => !isAdultCardOrTitle(c));
           if (args?.mediaType === "movie" || args?.mediaType === "series") {
             cards = cards.filter((c) => c.mediaType === args.mediaType);
           }
@@ -1448,7 +1474,7 @@ class AiChatService {
     const model = this.getModel();
     const isAdmin = params.role === "admin";
     const dbUser = await User.findByPk(params.userId);
-    const allowAdult = Boolean(dbUser?.preferences?.allowAdult);
+    const allowAdult = false;
     const preferredLanguage = String(dbUser?.preferences?.preferredLanguage || "").trim();
     const profileId = await catalogSyncService.getActiveProfileId();
     const tools = isAdmin ? [...BASE_TOOLS, ...ADMIN_TOOLS] : BASE_TOOLS;
@@ -1569,7 +1595,7 @@ class AiChatService {
             order: [["addedOrder", "DESC"]],
             limit: args?.mediaType ? limit * 4 : limit,
           });
-          let cards = rows.map(formatCatalogCard);
+          let cards = rows.map(formatCatalogCard).filter((c) => !isAdultCardOrTitle(c));
           if (args?.mediaType === "movie" || args?.mediaType === "series") {
             cards = cards.filter((c) => c.mediaType === args.mediaType);
           }
