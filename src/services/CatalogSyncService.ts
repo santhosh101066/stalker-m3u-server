@@ -2,7 +2,9 @@ import { Op } from "sequelize";
 import { CatalogItem } from "@/models/CatalogItem";
 import { CatalogEpisode } from "@/models/CatalogEpisode";
 import { ConfigProfile } from "@/models/ConfigProfile";
+import { Genre } from "@/models/Genre";
 import { SystemConfig } from "@/models/SystemConfig";
+import { User } from "@/models/User";
 import { UserProgress } from "@/models/UserProgress";
 import { serverManager } from "@/serverManager";
 import { notificationService } from "@/services/NotificationService";
@@ -118,9 +120,20 @@ class CatalogSyncService {
     page = 1,
     _totalItems = 0,
     fallbackCategoryId?: string
-  ): Promise<{ newMovies: number; newSeries: number; totalNew: number }> {
+  ): Promise<{
+    newMovies: number;
+    newSeries: number;
+    totalNew: number;
+    newSamples: Array<{
+      externalId: string;
+      mediaType: "movie" | "series";
+      title: string;
+      categoryId: string;
+      data: any;
+    }>;
+  }> {
     if (!items || items.length === 0) {
-      return { newMovies: 0, newSeries: 0, totalNew: 0 };
+      return { newMovies: 0, newSeries: 0, totalNew: 0, newSamples: [] };
     }
 
     const externalIds = items.map((i) => String(i.id)).filter(Boolean);
@@ -135,6 +148,13 @@ class CatalogSyncService {
 
     let newMovies = 0;
     let newSeries = 0;
+    const newSamples: Array<{
+      externalId: string;
+      mediaType: "movie" | "series";
+      title: string;
+      categoryId: string;
+      data: any;
+    }> = [];
 
     await CatalogItem.sequelize!.transaction(async (transaction) => {
       for (let idx = 0; idx < items.length; idx++) {
@@ -151,7 +171,8 @@ class CatalogSyncService {
           : mediaType === "series" ||
             (Array.isArray(item.series) && item.series.length > 0);
         const resolvedMediaType: "movie" | "series" = isSeriesItem ? "series" : "movie";
-        if (!existingSet.has(`${resolvedMediaType}:${extId}`)) {
+        const isNew = !existingSet.has(`${resolvedMediaType}:${extId}`);
+        if (isNew) {
           if (isSeriesItem) newSeries++;
           else newMovies++;
         }
@@ -162,6 +183,23 @@ class CatalogSyncService {
         const title = String(item.name || item.title || "").trim();
         const addedOrder = parseAddedOrder(item, page, idx);
         const isAdult = item.censored == 1 || String(item.censored) === "1";
+
+        if (isNew && !isAdult && title && newSamples.length < 15) {
+          newSamples.push({
+            externalId: extId,
+            mediaType: resolvedMediaType,
+            title,
+            categoryId,
+            data: {
+              ...item,
+              id: extId,
+              title,
+              name: item.name || title,
+              is_series: isSeriesItem ? 1 : 0,
+              category_id: categoryId,
+            },
+          });
+        }
 
         await CatalogItem.upsert(
           {
@@ -179,7 +217,7 @@ class CatalogSyncService {
       }
     });
 
-    return { newMovies, newSeries, totalNew: newMovies + newSeries };
+    return { newMovies, newSeries, totalNew: newMovies + newSeries, newSamples };
   }
 
   public async upsertCatalogItems(
@@ -236,12 +274,31 @@ class CatalogSyncService {
     mediaType: "movie" | "series",
     mode: "incremental" | "full",
     force = false
-  ): Promise<{ pagesFetched: number; newItems: number; newMovies: number; newSeries: number }> {
+  ): Promise<{
+    pagesFetched: number;
+    newItems: number;
+    newMovies: number;
+    newSeries: number;
+    newSamples: Array<{
+      externalId: string;
+      mediaType: "movie" | "series";
+      title: string;
+      categoryId: string;
+      data: any;
+    }>;
+  }> {
     const provider = serverManager.getProvider();
     let pagesFetched = 0;
     let newItems = 0;
     let newMovies = 0;
     let newSeries = 0;
+    const newSamples: Array<{
+      externalId: string;
+      mediaType: "movie" | "series";
+      title: string;
+      categoryId: string;
+      data: any;
+    }> = [];
     const maxPages =
       mode === "incremental" ? MAX_INCREMENTAL_PAGES : MAX_FULL_PAGES_PER_TYPE;
 
@@ -313,6 +370,9 @@ class CatalogSyncService {
       newItems += addedOnPage;
       newMovies += detailed.newMovies;
       newSeries += detailed.newSeries;
+      if (newSamples.length < 25 && detailed.newSamples.length > 0) {
+        newSamples.push(...detailed.newSamples.slice(0, 25 - newSamples.length));
+      }
 
       const pageSize = Number(res?.js?.max_page_items || 14);
       const estTotalPages =
@@ -346,7 +406,7 @@ class CatalogSyncService {
     logger.info(
       `[CatalogSync] [${mediaType}] Completed ${mode} sync: pagesFetched=${pagesFetched}, newItems=${newItems}`
     );
-    return { pagesFetched, newItems, newMovies, newSeries };
+    return { pagesFetched, newItems, newMovies, newSeries, newSamples };
   }
 
   public async syncWatchedEpisodes(profileId: number): Promise<number> {
@@ -589,11 +649,11 @@ class CatalogSyncService {
 
       const movieRes = await this.syncMediaType(profileId, "movie", mode, force).catch((err) => {
         logger.warn(`[CatalogSync] Movie ${mode} sync skipped after error: ${err?.message || err}`);
-        return { pagesFetched: 0, newItems: 0, newMovies: 0, newSeries: 0 };
+        return { pagesFetched: 0, newItems: 0, newMovies: 0, newSeries: 0, newSamples: [] };
       });
       const seriesRes = await this.syncMediaType(profileId, "series", mode, force).catch((err) => {
         logger.warn(`[CatalogSync] Series ${mode} sync skipped after error: ${err?.message || err}`);
-        return { pagesFetched: 0, newItems: 0, newMovies: 0, newSeries: 0 };
+        return { pagesFetched: 0, newItems: 0, newMovies: 0, newSeries: 0, newSamples: [] };
       });
 
       let backfillState = await this.getBackfillState(profileId);
@@ -647,21 +707,92 @@ class CatalogSyncService {
 
       const totalNewMovies = movieRes.newMovies + seriesRes.newMovies;
       const totalNewSeries = movieRes.newSeries + seriesRes.newSeries;
+      const allNewSamples = [...movieRes.newSamples, ...seriesRes.newSamples];
       if (totalNewMovies > 0 || totalNewSeries > 0) {
-        const parts: string[] = [];
-        if (totalNewMovies > 0) parts.push(`${totalNewMovies} new movies`);
-        if (totalNewSeries > 0) parts.push(`${totalNewSeries} new series`);
-        notificationService
-          .create({
-            type: "new_content",
-            title: "New Content Available",
-            message: `Added ${parts.join(" and ")} to your catalog.`,
+        const genres = await Genre.findAll({ where: { profileId } }).catch(() => []);
+        const genreMap = new Map<string, string>();
+        for (const g of genres) {
+          genreMap.set(String(g.id), String(g.title || ""));
+        }
+        const activeUsers = await User.findAll({ where: { isActive: true } }).catch(() => []);
+
+        const buildPayload = (
+          samples: typeof allNewSamples,
+          langLabel?: string,
+          movieCountOverride?: number,
+          seriesCountOverride?: number
+        ) => {
+          const mCount = movieCountOverride ?? samples.filter((s) => s.mediaType === "movie").length;
+          const sCount = seriesCountOverride ?? samples.filter((s) => s.mediaType === "series").length;
+          const first = samples[0];
+          const prefix = langLabel ? `${langLabel} ` : "";
+          if (samples.length === 1 && first) {
+            const typeLabel = first.mediaType === "series" ? "Series" : "Movie";
+            return {
+              title: `New ${prefix}${typeLabel}: ${first.title}`,
+              message: "Just added to your library — tap to view.",
+              meta: {
+                mediaId: first.externalId,
+                mediaType: first.mediaType,
+                title: first.title,
+                categoryId: first.categoryId,
+                rawData: first.data,
+                language: langLabel || null,
+              },
+            };
+          }
+          const parts: string[] = [];
+          if (mCount > 0) parts.push(`${mCount} new ${prefix}movie${mCount > 1 ? "s" : ""}`);
+          if (sCount > 0) parts.push(`${sCount} new ${prefix}series`);
+          return {
+            title: langLabel ? `New ${langLabel} Additions` : "New Content Available",
+            message: first
+              ? `Added ${parts.join(" and ")} including ${first.title}.`
+              : `Added ${parts.join(" and ")} to your library.`,
             meta: {
-              newMovies: totalNewMovies,
-              newSeries: totalNewSeries,
+              newMovies: mCount,
+              newSeries: sCount,
+              ...(first
+                ? {
+                    mediaId: first.externalId,
+                    mediaType: first.mediaType,
+                    title: first.title,
+                    categoryId: first.categoryId,
+                    rawData: first.data,
+                  }
+                : {}),
+              language: langLabel || null,
             },
-          })
-          .catch(() => {});
+          };
+        };
+
+        if (activeUsers.length === 0) {
+          const p = buildPayload(allNewSamples, undefined, totalNewMovies, totalNewSeries);
+          notificationService
+            .create({ type: "new_content", ...p })
+            .catch(() => {});
+        } else {
+          for (const u of activeUsers) {
+            const prefLang = String((u.preferences as any)?.preferredLanguage || "").trim();
+            if (prefLang) {
+              const langLower = prefLang.toLowerCase();
+              const matched = allNewSamples.filter((s) => {
+                const cat = genreMap.get(String(s.categoryId)) || "";
+                return `${s.title} ${cat}`.toLowerCase().includes(langLower);
+              });
+              if (matched.length === 0) continue;
+              const p = buildPayload(matched, prefLang);
+              notificationService
+                .create({ userId: u.id, type: "new_content", ...p })
+                .catch(() => {});
+            } else {
+              const p = buildPayload(allNewSamples, undefined, totalNewMovies, totalNewSeries);
+              notificationService
+                .create({ userId: u.id, type: "new_content", ...p })
+                .catch(() => {});
+            }
+          }
+        }
       }
 
       return {
