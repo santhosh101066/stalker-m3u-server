@@ -712,7 +712,14 @@ class CatalogSyncService {
         const genres = await Genre.findAll({ where: { profileId } }).catch(() => []);
         const genreMap = new Map<string, string>();
         for (const g of genres) {
-          genreMap.set(String(g.id), String(g.title || ""));
+          if (g.type === "channel") continue;
+          const title = String(g.title || "");
+          const idStr = String(g.id);
+          const idx = idStr.lastIndexOf("_");
+          const rawId = idx >= 0 ? idStr.slice(idx + 1) : idStr;
+          genreMap.set(`${g.type}:${rawId}`, title);
+          if (!genreMap.has(rawId)) genreMap.set(rawId, title);
+          genreMap.set(idStr, title);
         }
         const activeUsers = await User.findAll({ where: { isActive: true } }).catch(() => []);
 
@@ -777,7 +784,10 @@ class CatalogSyncService {
             if (prefLang) {
               const langLower = prefLang.toLowerCase();
               const matched = allNewSamples.filter((s) => {
-                const cat = genreMap.get(String(s.categoryId)) || "";
+                const cat =
+                  genreMap.get(`${s.mediaType}:${String(s.categoryId)}`) ||
+                  genreMap.get(String(s.categoryId)) ||
+                  String((s.data as any)?.category_name || "");
                 return `${s.title} ${cat}`.toLowerCase().includes(langLower);
               });
               if (matched.length === 0) continue;

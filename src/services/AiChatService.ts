@@ -627,10 +627,17 @@ class AiChatService {
     const genreMap = new Map<string, string>();
     const adultCategoryIds = new Set<string>();
     for (const g of genres) {
+      if (g.type === "channel") continue;
       const title = String(g.title || "");
-      genreMap.set(String(g.id), title);
+      const idStr = String(g.id);
+      const idx = idStr.lastIndexOf("_");
+      const rawId = idx >= 0 ? idStr.slice(idx + 1) : idStr;
+      genreMap.set(`${g.type}:${rawId}`, title);
+      if (!genreMap.has(rawId)) genreMap.set(rawId, title);
+      genreMap.set(idStr, title);
       if (ADULT_CONTENT_PATTERN.test(title)) {
-        adultCategoryIds.add(String(g.id));
+        adultCategoryIds.add(idStr);
+        adultCategoryIds.add(rawId);
       }
     }
 
@@ -702,9 +709,14 @@ class AiChatService {
 
     const cardMap = new Map<string, any>();
     const pushCard = (card: any) => {
-      const catName = genreMap.get(String(card.category_id ?? "")) || "";
+      const cardCatId = String(card.category_id ?? "");
+      const cardMediaKey = card.is_series == 1 || card.mediaType === "series" ? "series" : "movie";
+      const catName =
+        genreMap.get(`${cardMediaKey}:${cardCatId}`) ||
+        genreMap.get(cardCatId) ||
+        String(card.category_name ?? "");
       if (
-        adultCategoryIds.has(String(card.category_id ?? "")) ||
+        adultCategoryIds.has(cardCatId) ||
         isAdultCardOrTitle(card, catName)
       ) {
         return;

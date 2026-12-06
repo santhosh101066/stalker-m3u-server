@@ -393,9 +393,17 @@ class CarouselService {
       // Identify priority categories: Web Series, Latest Movies, UHD/4K, and HD releases
       const PRIORITY_CAT_PATTERN =
         /\b(web\s*series|webseries|series|latest|new|4k|uhd|hdr|netflix|prime|hotstar|aha|sony|zee5|hd)\b/i;
-      const priorityGenreIds = genres
-        .filter((g) => PRIORITY_CAT_PATTERN.test(String(g.title || "")))
-        .map((g) => String(g.id));
+      const rawGenreId = (id: string) => {
+        const str = String(id || "");
+        const idx = str.lastIndexOf("_");
+        return idx >= 0 ? str.slice(idx + 1) : str;
+      };
+      const priorityGenres = genres.filter(
+        (g) => g.type !== "channel" && PRIORITY_CAT_PATTERN.test(String(g.title || ""))
+      );
+      const priorityGenreIds = Array.from(
+        new Set(priorityGenres.map((g) => rawGenreId(String(g.id))))
+      );
 
       // If priority categories have few local items, pull page 1 from top 3 priority categories live
       if (priorityGenreIds.length > 0) {
@@ -404,12 +412,13 @@ class CarouselService {
         });
         if (localPriorityCount < 15) {
           const provider = serverManager.getProvider();
-          for (const g of genres.filter((x) => priorityGenreIds.includes(String(x.id))).slice(0, 3)) {
+          for (const g of priorityGenres.slice(0, 3)) {
+            const catId = rawGenreId(String(g.id));
             try {
               const isSer = g.type === "series";
               const res = isSer
-                ? await provider.getSeries({ category: String(g.id), page: 1, movieId: 0, seasonId: 0, episodeId: 0, search: "" })
-                : await provider.getMovies({ category: String(g.id), page: 1, movieId: 0, seasonId: 0, episodeId: 0, search: "" });
+                ? await provider.getSeries({ category: catId, page: 1, movieId: 0, seasonId: 0, episodeId: 0, search: "" })
+                : await provider.getMovies({ category: catId, page: 1, movieId: 0, seasonId: 0, episodeId: 0, search: "" });
               const list: any[] = res?.js?.data || [];
               if (list.length > 0) {
                 await catalogSyncService.upsertCatalogItems(
@@ -418,7 +427,7 @@ class CarouselService {
                   list,
                   1,
                   list.length,
-                  String(g.id)
+                  catId
                 );
               }
             } catch {
@@ -458,55 +467,69 @@ class CarouselService {
 
       const genreMap = new Map<string, string>();
       for (const g of genres) {
-        genreMap.set(String(g.id), String(g.title || ""));
+        if (g.type === "channel") continue;
+        const title = String(g.title || "");
+        const rawId = rawGenreId(String(g.id));
+        genreMap.set(`${g.type}:${rawId}`, title);
+        if (!genreMap.has(rawId)) genreMap.set(rawId, title);
+        genreMap.set(String(g.id), title);
       }
 
       // Filter out CAM/low-quality prints and items without posters
-      const cleanCandidates = rows
-        .map((r) => {
-          const d = (r.data && typeof r.data === "object" ? r.data : {}) as Record<string, any>;
-          const title = String(d.title || d.name || r.title || "").trim();
-          const poster = resolvePosterUrl(d.screenshot_uri);
-          const rating = Number(d.rating_imdb || 0);
-          const year = String(d.year || "");
-          const isSeries =
-            r.mediaType === "series" ||
-            d.is_series == 1 ||
-            d.is_series === "1" ||
-            d.is_series === true;
-          const catName = genreMap.get(String(r.categoryId)) || "";
-          const isPriorityCat = PRIORITY_CAT_PATTERN.test(catName);
-          const isLatestOrWebSeries =
-            isSeries || /\b(latest|new|web\s*series|webseries)\b/i.test(catName);
-          return {
-            externalId: String(d.id || r.externalId),
-            mediaType: (isSeries ? "series" : "movie") as "movie" | "series",
+      const toCleanCandidate = (r: CatalogItem) => {
+        const d = (r.data && typeof r.data === "object" ? r.data : {}) as Record<string, any>;
+        const title = String(d.title || d.name || r.title || "").trim();
+        const poster = resolvePosterUrl(d.screenshot_uri);
+        const rating = Number(d.rating_imdb || 0);
+        const year = String(d.year || "");
+        const isSeries =
+          r.mediaType === "series" ||
+          d.is_series == 1 ||
+          d.is_series === "1" ||
+          d.is_series === true;
+        const mediaKey = isSeries ? "series" : "movie";
+        const catName =
+          genreMap.get(`${mediaKey}:${String(r.categoryId)}`) ||
+          genreMap.get(String(r.categoryId)) ||
+          String(d.category_name || "");
+        const isPriorityCat = PRIORITY_CAT_PATTERN.test(catName);
+        const isLatestOrWebSeries =
+          isSeries || /\b(latest|new|web\s*series|webseries)\b/i.test(catName);
+        return {
+          externalId: String(d.id || r.externalId),
+          mediaType: mediaKey as "movie" | "series",
+          title,
+          poster,
+          rating: Number.isNaN(rating) ? 0 : rating,
+          year,
+          addedOrder: Number(r.addedOrder || 0),
+          categoryName: catName,
+          isPriorityCat,
+          isLatestOrWebSeries,
+          genres: String(d.genres_str || catName || ""),
+          description: String(d.description || "").trim(),
+          rawData: {
+            ...d,
+            id: String(d.id || r.externalId),
             title,
-            poster,
-            rating: Number.isNaN(rating) ? 0 : rating,
-            year,
-            addedOrder: Number(r.addedOrder || 0),
-            categoryName: catName,
-            isPriorityCat,
-            isLatestOrWebSeries,
-            genres: String(d.genres_str || catName || ""),
-            description: String(d.description || "").trim(),
-            rawData: {
-              ...d,
-              id: String(d.id || r.externalId),
-              title,
-              name: d.name || title,
-              is_series: isSeries ? 1 : 0,
-              category_id: d.category_id ?? r.categoryId,
-            },
-          };
-        })
+            name: d.name || title,
+            is_series: isSeries ? 1 : 0,
+            category_id: d.category_id ?? r.categoryId,
+            category_name: catName || d.category_name || "",
+          },
+        };
+      };
+
+      const cleanCandidates = rows
+        .map(toCleanCandidate)
         .filter(
           (c) =>
             c.title &&
             c.poster &&
             !CAM_PATTERN.test(c.title) &&
-            !CAM_PATTERN.test(c.description)
+            !CAM_PATTERN.test(c.description) &&
+            !/^TV-CATCHUP\b/i.test(c.title) &&
+            !/\bTV SERIES\b/i.test(c.categoryName)
         );
 
       if (cleanCandidates.length === 0) {
@@ -781,14 +804,48 @@ class CarouselService {
 
       for (const lang of langs) {
         const langLower = lang.toLowerCase();
-        const langPool = allCandidates.filter((c) =>
+        let langPool = allCandidates.filter((c) =>
           `${c.title} ${c.categoryName} ${c.genres}`.toLowerCase().includes(langLower)
         );
-        const mergedPool =
-          langPool.length >= 3
-            ? langPool
-            : [...langPool, ...allCandidates.filter((c) => !langPool.includes(c))];
-        const langSlides = await curatePool(mergedPool, `${lang} Spotlight`);
+        if (langPool.length < 5) {
+          const langGenreIds = Array.from(
+            new Set(
+              genres
+                .filter((g) => g.type !== "channel" && String(g.title || "").toLowerCase().includes(langLower))
+                .map((g) => rawGenreId(String(g.id)))
+            )
+          );
+          if (langGenreIds.length > 0) {
+            const extraRows = await CatalogItem.findAll({
+              where: { profileId, isAdult: false, categoryId: { [Op.in]: langGenreIds } },
+              order: [["addedOrder", "DESC"]],
+              limit: 60,
+            });
+            const extraClean = extraRows
+              .map(toCleanCandidate)
+              .filter(
+                (c) =>
+                  c.title &&
+                  c.poster &&
+                  !CAM_PATTERN.test(c.title) &&
+                  !CAM_PATTERN.test(c.description) &&
+                  !/^TV-CATCHUP\b/i.test(c.title) &&
+                  !/\bTV SERIES\b/i.test(c.categoryName)
+              );
+            const seenLang = new Set(langPool.map((c) => `${c.mediaType}:${c.externalId}`));
+            for (const c of extraClean) {
+              const key = `${c.mediaType}:${c.externalId}`;
+              if (!seenLang.has(key)) {
+                seenLang.add(key);
+                langPool.push(c);
+              }
+            }
+          }
+        }
+        if (langPool.length === 0) {
+          continue;
+        }
+        const langSlides = await curatePool(langPool, `${lang} Spotlight`);
         await SystemConfig.upsert({
           key: `carousel_auto_slides_${langLower}`,
           value: langSlides,
