@@ -565,9 +565,9 @@ class CarouselService {
         pool: typeof allCandidates,
         badgeLabel: string
       ): Promise<CarouselSlideItem[]> => {
-        const latestMovies = pool.filter((c) => c.mediaType === "movie").slice(0, 10);
-        const latestSeries = pool.filter((c) => c.mediaType === "series").slice(0, 10);
-        const slicedPool = [...latestMovies, ...latestSeries].slice(0, 20);
+        const latestMovies = pool.filter((c) => c.mediaType === "movie").slice(0, 15);
+        const latestSeries = pool.filter((c) => c.mediaType === "series").slice(0, 15);
+        const slicedPool = [...latestMovies, ...latestSeries].slice(0, 30);
         let chosenIds: string[] = [];
         let aiTaglines: Record<string, string> = {};
         const snippetCache = new Map<string, string>();
@@ -624,7 +624,7 @@ class CarouselService {
               {
                 role: "system",
                 content:
-                  `You curate 5 hero banner picks for an IPTV home carousel, focusing strictly on the LATEST movies (${currentYear - 1}-${currentYear}) and new/trending web series (include a balanced mix of both movies and series). Avoid old catalog titles and CAM rips. You may call \`search_web_info\` or \`find_widescreen_backdrop\` to verify top candidates before finalizing. Return ONLY raw JSON at the end: {"picks":[{"id":"...","tagline":"short 1-sentence hook"}]}.`,
+                  `You curate 10 hero banner picks for an IPTV home carousel, focusing strictly on the LATEST movies (${currentYear - 1}-${currentYear}) and new/trending web series (include a balanced mix of both movies and series). Avoid old catalog titles and CAM rips. You may call \`search_web_info\` or \`find_widescreen_backdrop\` to verify top candidates before finalizing. Return ONLY raw JSON at the end: {"picks":[{"id":"...","tagline":"short 1-sentence hook"}]}.`,
               },
               {
                 role: "user",
@@ -641,7 +641,7 @@ class CarouselService {
                   tools: carouselTools,
                   tool_choice: "auto",
                   temperature: 0.4,
-                  max_tokens: 1536,
+                  max_tokens: 2048,
                 },
                 {
                   headers: {
@@ -735,9 +735,9 @@ class CarouselService {
             ? chosenIds
                 .map((id) => slicedPool.find((c) => c.externalId === id))
                 .filter((c): c is NonNullable<typeof c> => Boolean(c))
-            : slicedPool.slice(0, 5);
+            : slicedPool.slice(0, 10);
 
-        const finalSelected = (selected.length > 0 ? selected : slicedPool).slice(0, 5);
+        const finalSelected = (selected.length > 0 ? selected : slicedPool).slice(0, 10);
 
         const slides: CarouselSlideItem[] = [];
         for (let i = 0; i < finalSelected.length; i++) {
