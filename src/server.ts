@@ -145,7 +145,7 @@ const init = async () => {
     if (user?.userId) {
       const now = Date.now();
       const lastRecorded = userActivityThrottle.get(user.userId) || 0;
-      if (now - lastRecorded > 60 * 60 * 1000) {
+      if (now - lastRecorded > 5 * 60 * 1000) {
         userActivityThrottle.set(user.userId, now);
         User.findByPk(user.userId)
           .then(async (dbUser) => {

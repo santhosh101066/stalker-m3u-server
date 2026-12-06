@@ -19,7 +19,13 @@ export const userManagementRoutes: ServerRoute[] = [
         const users = await User.findAll({
           order: [["createdAt", "DESC"]]
         });
-        return users;
+        return users.map((u) => {
+          const json: any = u.toJSON();
+          return {
+            ...json,
+            lastActiveAt: json.preferences?.lastActiveAt || null,
+          };
+        });
       } catch (error: any) {
         console.error("Error listing users:", error);
         return h.response({ error: error?.message || "Internal Server Error", message: error?.message || "Internal Server Error" }).code(500);
