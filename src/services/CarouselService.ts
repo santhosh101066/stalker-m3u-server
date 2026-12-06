@@ -476,6 +476,8 @@ class CarouselService {
             d.is_series === true;
           const catName = genreMap.get(String(r.categoryId)) || "";
           const isPriorityCat = PRIORITY_CAT_PATTERN.test(catName);
+          const isLatestOrWebSeries =
+            isSeries || /\b(latest|new|web\s*series|webseries)\b/i.test(catName);
           return {
             externalId: String(d.id || r.externalId),
             mediaType: (isSeries ? "series" : "movie") as "movie" | "series",
@@ -483,8 +485,10 @@ class CarouselService {
             poster,
             rating: Number.isNaN(rating) ? 0 : rating,
             year,
+            addedOrder: Number(r.addedOrder || 0),
             categoryName: catName,
             isPriorityCat,
+            isLatestOrWebSeries,
             genres: String(d.genres_str || catName || ""),
             description: String(d.description || "").trim(),
             rawData: {
@@ -518,17 +522,29 @@ class CarouselService {
         }
       }
 
+      const currentYear = new Date().getFullYear();
       const allCandidates = Array.from(uniqueMap.values()).sort((a, b) => {
-        const scoreA = a.rating + (a.isPriorityCat ? 3 : 0);
-        const scoreB = b.rating + (b.isPriorityCat ? 3 : 0);
-        return scoreB - scoreA;
+        const score = (c: typeof a) => {
+          const y = parseInt(String(c.year || "").slice(0, 4), 10) || 0;
+          let s = c.rating * 0.5;
+          if (y >= currentYear) s += 14;
+          else if (y === currentYear - 1) s += 10;
+          else if (y > 0 && y < currentYear - 2) s -= 6;
+          if (c.isLatestOrWebSeries) s += 6;
+          if (c.isPriorityCat) s += 3;
+          return s;
+        };
+        const diff = score(b) - score(a);
+        return diff !== 0 ? diff : b.addedOrder - a.addedOrder;
       });
 
       const curatePool = async (
         pool: typeof allCandidates,
         badgeLabel: string
       ): Promise<CarouselSlideItem[]> => {
-        const slicedPool = pool.slice(0, 20);
+        const latestMovies = pool.filter((c) => c.mediaType === "movie").slice(0, 10);
+        const latestSeries = pool.filter((c) => c.mediaType === "series").slice(0, 10);
+        const slicedPool = [...latestMovies, ...latestSeries].slice(0, 20);
         let chosenIds: string[] = [];
         let aiTaglines: Record<string, string> = {};
         const snippetCache = new Map<string, string>();
@@ -585,7 +601,7 @@ class CarouselService {
               {
                 role: "system",
                 content:
-                  'You curate 5 diverse, high-quality hero banner picks for an IPTV home carousel. You may call `search_web_info` or `find_widescreen_backdrop` to verify top candidates before finalizing. Avoid CAM rips or duplicates. Return ONLY raw JSON at the end: {"picks":[{"id":"...","tagline":"short 1-sentence hook"}]}.',
+                  `You curate 5 hero banner picks for an IPTV home carousel, focusing strictly on the LATEST movies (${currentYear - 1}-${currentYear}) and new/trending web series (include a balanced mix of both movies and series). Avoid old catalog titles and CAM rips. You may call \`search_web_info\` or \`find_widescreen_backdrop\` to verify top candidates before finalizing. Return ONLY raw JSON at the end: {"picks":[{"id":"...","tagline":"short 1-sentence hook"}]}.`,
               },
               {
                 role: "user",
