@@ -463,18 +463,23 @@ class DownloadQueueService {
         const attempt = async (lp: { series: string; id: number; cmd?: string }) => {
           for (const flag of [1, 0]) {
             const url = await tryResolveWith(lp, flag);
-            if (!url) continue;
+            if (!url) {
+              logger.warn(`[DownloadQueue] tryResolveWith returned empty (id=${lp.id}, series=${lp.series}, isSeries=${isSeriesBool}, download=${flag}, cmd=${lp.cmd || ""})`);
+              continue;
+            }
             const headers = isPortalUrl(url)
               ? ((portalConfig.headers as Record<string, string>) || {})
               : {};
             const probe = await probeTarget(url, headers);
             if (probe.ok) {
+              logger.info(`[DownloadQueue] Resolved stream (id=${lp.id}, download=${flag}, isHls=${probe.isHls})`);
               return {
                 url,
                 headers: { "User-Agent": "VLC/3.0.16 LibVLC/3.0.16", Accept: "*/*", ...headers },
                 isHls: probe.isHls,
               };
             }
+            logger.warn(`[DownloadQueue] Probe failed (id=${lp.id}, download=${flag}, url=${url})`);
           }
           return null;
         };
