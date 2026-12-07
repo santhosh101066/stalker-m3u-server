@@ -16,7 +16,8 @@ import { CatalogItem } from "@/models/CatalogItem";
 import { CatalogEpisode } from "@/models/CatalogEpisode";
 import { catalogSyncService } from "@/services/CatalogSyncService";
 import { stalkerApi } from "@/utils/stalker";
-import { Readable } from "stream";
+import { Readable, PassThrough } from "stream";
+import { spawn } from "child_process";
 import crypto from "crypto";
 import { getEpgCache, getOrFetchChannelsEpg } from "@/utils/epg";
 import { User } from "@/models/User";
@@ -1100,12 +1101,126 @@ export const stalkerV2: ServerRoute[] = [
     path: "/api/v2/download",
     handler: async (request, h) => {
       try {
-        const { path, id, series, isSeries, cmd } = request.query as {
+        const { path, id, series, isSeries, cmd, title } = request.query as {
           path?: string;
           id?: string;
           series?: string;
           isSeries?: string;
           cmd?: string;
+          title?: string;
+        };
+
+        const sanitizeFilename = (raw: string) =>
+          raw
+            .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 120) || `media_${id || "download"}`;
+
+        const baseFilename = sanitizeFilename(title || `media_${id || "download"}`);
+        const pickExt = (url: string) => {
+          const clean = url.split("?")[0].toLowerCase();
+          if (clean.endsWith(".mkv")) return ".mkv";
+          if (clean.endsWith(".avi")) return ".avi";
+          if (clean.endsWith(".ts")) return ".ts";
+          return ".mp4";
+        };
+
+        const streamDirectOrHls = async (
+          targetUrl: string,
+          headers: Record<string, string>,
+          params: Record<string, any> = {}
+        ) => {
+          const isHls =
+            targetUrl.toLowerCase().includes(".m3u8") ||
+            targetUrl.toLowerCase().includes("index.m3u8");
+
+          if (isHls) {
+            const passThrough = new PassThrough();
+            const headerLines = Object.entries(headers)
+              .map(([k, v]) => `${k}: ${v}`)
+              .join("\r\n");
+            const ffArgs = [
+              "-y",
+              "-loglevel",
+              "error",
+              ...(headerLines ? ["-headers", `${headerLines}\r\n`] : []),
+              "-i",
+              targetUrl,
+              "-c",
+              "copy",
+              "-movflags",
+              "frag_keyframe+empty_moov",
+              "-f",
+              "mp4",
+              "pipe:1",
+            ];
+            const ff = spawn("ffmpeg", ffArgs);
+            ff.stdout.pipe(passThrough);
+            ff.stderr.on("data", () => {});
+            ff.on("error", (err) => {
+              passThrough.destroy(err);
+            });
+            ff.on("close", (code) => {
+              if (code !== 0 && !passThrough.destroyed) {
+                passThrough.end();
+              }
+            });
+            request.raw.req.on("close", () => {
+              if (!ff.killed) ff.kill("SIGKILL");
+            });
+
+            return h
+              .response(passThrough)
+              .header("Content-Type", "video/mp4")
+              .header("Content-Disposition", `attachment; filename="${baseFilename}.mp4"`)
+              .code(200);
+          }
+
+          const reqHeaders: Record<string, string> = { ...headers };
+          if (request.headers.range) {
+            reqHeaders["Range"] = String(request.headers.range);
+          }
+
+          const response = await axios({
+            method: "get",
+            url: targetUrl,
+            headers: reqHeaders,
+            params,
+            responseType: "stream",
+            maxRedirects: 5,
+            timeout: 30000,
+            validateStatus: () => true,
+          });
+
+          if (response.status >= 400) {
+            response.data?.destroy?.();
+            return h.response({ error: `Upstream returned ${response.status}` }).code(response.status);
+          }
+
+          request.raw.req.on("close", () => {
+            response.data?.destroy?.();
+          });
+
+          const proxyResponse = h.response(response.data);
+          const headersToCopy = [
+            "content-type",
+            "content-length",
+            "accept-ranges",
+            "content-range",
+          ];
+          for (const [key, value] of Object.entries(response.headers)) {
+            if (value && headersToCopy.includes(key.toLowerCase())) {
+              proxyResponse.header(key, value.toString());
+            }
+          }
+          const ext = pickExt(targetUrl);
+          proxyResponse.header(
+            "Content-Disposition",
+            `attachment; filename="${baseFilename}${ext}"`
+          );
+          proxyResponse.code(response.status);
+          return proxyResponse;
         };
 
         const provider = serverManager.getProvider();
@@ -1120,137 +1235,62 @@ export const stalkerV2: ServerRoute[] = [
             }
 
             const isSeriesBool = isSeries === "1" || isSeries === "true";
-            
-            // Try download mode (download=1)
-            let linkData: any;
-            if (isSeriesBool) {
-              linkData = await stalker.getSeriesLink({
-                series: series || "0",
-                id: Number(id),
-                download: 1,
-                cmd: cmd,
-              });
-            } else {
-              linkData = await stalker.getMovieLink({
-                series: series || "0",
-                id: Number(id),
-                download: 1,
-                cmd: cmd,
-              });
-            }
+            const linkParams = {
+              series: series || "0",
+              id: Number(id),
+              cmd,
+            };
 
-            let resolvedUrl = linkData?.js?.cmd || linkData?.cmd;
-            if (resolvedUrl) {
-              resolvedUrl = resolveStalkerUrl(stalker, resolvedUrl);
-            }
-
-            // If we got a valid download link, let's request it
-            if (resolvedUrl && !resolvedUrl.includes("error=nothing_to_play") && !(linkData?.js?.error === "nothing_to_play")) {
-              const config = stalker._getAxiosRequestConfig({}, token || "");
-              
-              // Validate that get_download_link.php doesn't return 404
-              const validateRes = await axios({
-                method: "get",
-                url: resolvedUrl,
-                headers: config.headers,
-                params: config.params,
-                validateStatus: () => true,
-              });
-
-              // If it's valid, request stream proxy
-              if (validateRes.status === 200 || validateRes.status === 206) {
-                // If it returned nothing_to_play in data, skip to play fallback
-                const dataStr = typeof validateRes.data === "string" ? validateRes.data : JSON.stringify(validateRes.data);
-                if (!dataStr.includes("nothing_to_play")) {
-                  const response = await axios({
-                    method: "get",
-                    url: resolvedUrl,
-                    headers: config.headers,
-                    params: config.params,
-                    responseType: "stream",
-                    validateStatus: () => true,
-                  });
-
-                  const proxyResponse = h.response(response.data);
-                  const headersToCopy = ["content-type", "content-length", "content-disposition", "accept-ranges", "content-range"];
-                  for (const [key, value] of Object.entries(response.headers)) {
-                    if (value && headersToCopy.includes(key.toLowerCase())) {
-                      proxyResponse.header(key, value.toString());
-                    }
-                  }
-                  if (!response.headers["content-disposition"]) {
-                    proxyResponse.header("Content-Disposition", `attachment; filename="media_${id || "download"}.mp4"`);
-                  }
-                  proxyResponse.code(response.status);
-                  return proxyResponse;
+            const tryResolve = async (downloadFlag: number) => {
+              if (isSeriesBool) {
+                const sRes = await stalker
+                  .getSeriesLink({ ...linkParams, download: downloadFlag })
+                  .catch(() => null);
+                const sUrl = sRes?.js?.cmd || sRes?.cmd;
+                if (sUrl && !String(sUrl).includes("nothing_to_play") && sRes?.js?.error !== "nothing_to_play") {
+                  return resolveStalkerUrl(stalker, sUrl);
                 }
               }
-            }
+              const mRes = await stalker
+                .getMovieLink({ ...linkParams, download: downloadFlag })
+                .catch(() => null);
+              const mUrl = mRes?.js?.cmd || mRes?.cmd;
+              if (mUrl && !String(mUrl).includes("nothing_to_play") && mRes?.js?.error !== "nothing_to_play") {
+                return resolveStalkerUrl(stalker, mUrl);
+              }
+              return "";
+            };
 
-            // Fallback: Try play mode (download=0)
-            let playLinkData: any;
-            if (isSeriesBool) {
-              playLinkData = await stalker.getSeriesLink({
-                series: series || "0",
-                id: Number(id),
-                download: 0,
-                cmd: cmd,
-              });
-            } else {
-              playLinkData = await stalker.getMovieLink({
-                series: series || "0",
-                id: Number(id),
-                download: 0,
-                cmd: cmd,
-              });
-            }
+            const config = stalker._getAxiosRequestConfig({}, token || "");
 
-            let playUrl = playLinkData?.js?.cmd || playLinkData?.cmd;
-            if (playUrl) {
-              playUrl = resolveStalkerUrl(stalker, playUrl);
-            }
-            if (playUrl) {
-              const config = stalker._getAxiosRequestConfig({}, token || "");
-
-              // If playUrl is an m3u8 playlist, serve the playlist file as attachment
-              if (playUrl.includes(".m3u8") || playUrl.includes("index.m3u8")) {
-                const playRes = await axios({
+            // Try download=1 first with lightweight stream range probe (no full-file buffering)
+            const downloadUrl = await tryResolve(1);
+            if (downloadUrl) {
+              try {
+                const probe = await axios({
                   method: "get",
-                  url: playUrl,
-                  headers: config.headers,
-                  responseType: "text",
-                });
-                
-                const filename = `stream_${id}.m3u8`;
-                return h.response(playRes.data)
-                  .header("Content-Type", "application/x-mpegurl")
-                  .header("Content-Disposition", `attachment; filename="${filename}"`)
-                  .code(200);
-              } else {
-                // Otherwise stream the play link direct file
-                const response = await axios({
-                  method: "get",
-                  url: playUrl,
-                  headers: config.headers,
+                  url: downloadUrl,
+                  headers: { ...config.headers, Range: "bytes=0-1" },
                   params: config.params,
                   responseType: "stream",
+                  timeout: 8000,
                   validateStatus: () => true,
                 });
-
-                const proxyResponse = h.response(response.data);
-                const headersToCopy = ["content-type", "content-length", "content-disposition", "accept-ranges", "content-range"];
-                for (const [key, value] of Object.entries(response.headers)) {
-                  if (value && headersToCopy.includes(key.toLowerCase())) {
-                    proxyResponse.header(key, value.toString());
-                  }
+                probe.data?.destroy?.();
+                if (probe.status === 200 || probe.status === 206) {
+                  return await streamDirectOrHls(downloadUrl, config.headers, config.params);
                 }
-                if (!response.headers["content-disposition"]) {
-                  proxyResponse.header("Content-Disposition", `attachment; filename="media_${id || "download"}.mp4"`);
-                }
-                proxyResponse.code(response.status);
-                return proxyResponse;
+              } catch {
+                // Fall through to play mode
               }
             }
+
+            // Fallback: play mode (download=0)
+            const playUrl = await tryResolve(0);
+            if (playUrl) {
+              return await streamDirectOrHls(playUrl, config.headers, config.params);
+            }
+
             return h.response({ error: "Failed to resolve stream link for download" }).code(404);
           } else {
             // For Xtream and others
@@ -1261,28 +1301,17 @@ export const stalkerV2: ServerRoute[] = [
               playUrl = path;
             } else if (cmd) {
               playUrl = cmd;
+            } else {
+              const isSeriesBool = isSeries === "1" || isSeries === "true";
+              const linkRes = isSeriesBool
+                ? await provider.getSeriesLink({ series: series || "0", id: Number(id), download: 1, cmd }).catch(() => null)
+                : await provider.getMovieLink({ series: series || "0", id: Number(id), download: 1, cmd }).catch(() => null);
+              playUrl = linkRes?.js?.cmd || linkRes?.cmd || "";
             }
             if (playUrl) {
-              const response = await axios({
-                method: "get",
-                url: playUrl,
-                headers: { "User-Agent": "VLC/3.0.16 LibVLC/3.0.16" },
-                responseType: "stream",
-                validateStatus: () => true,
+              return await streamDirectOrHls(playUrl, {
+                "User-Agent": "VLC/3.0.16 LibVLC/3.0.16",
               });
-
-              const proxyResponse = h.response(response.data);
-              const headersToCopy = ["content-type", "content-length", "content-disposition", "accept-ranges", "content-range"];
-              for (const [key, value] of Object.entries(response.headers)) {
-                if (value && headersToCopy.includes(key.toLowerCase())) {
-                  proxyResponse.header(key, value.toString());
-                }
-              }
-              if (!response.headers["content-disposition"]) {
-                proxyResponse.header("Content-Disposition", `attachment; filename="media_${id || "download"}.mp4"`);
-              }
-              proxyResponse.code(response.status);
-              return proxyResponse;
             }
             return h.response({ error: "Failed to resolve playUrl" }).code(404);
           }
@@ -1303,11 +1332,7 @@ export const stalkerV2: ServerRoute[] = [
           if (!token) {
             token = await stalker.getToken(false);
           }
-
-          if (path) {
-            targetUrl = resolveStalkerUrl(stalker, path);
-          }
-
+          targetUrl = resolveStalkerUrl(stalker, path);
           const config = stalker._getAxiosRequestConfig({}, token || "");
           headers = config.headers;
           params = config.params || {};
@@ -1320,35 +1345,7 @@ export const stalkerV2: ServerRoute[] = [
           };
         }
 
-        const response = await axios({
-          method: "get",
-          url: targetUrl,
-          headers: headers,
-          params: params,
-          responseType: "stream",
-          validateStatus: () => true,
-        });
-
-        const proxyResponse = h.response(response.data);
-
-        const headersToCopy = [
-          "content-type",
-          "content-length",
-          "content-disposition",
-          "accept-ranges",
-          "content-range",
-        ];
-        for (const [key, value] of Object.entries(response.headers)) {
-          if (value && headersToCopy.includes(key.toLowerCase())) {
-            proxyResponse.header(key, value.toString());
-          }
-        }
-        if (!response.headers["content-disposition"]) {
-          proxyResponse.header("Content-Disposition", `attachment; filename="media_download.mp4"`);
-        }
-
-        proxyResponse.code(response.status);
-        return proxyResponse;
+        return await streamDirectOrHls(targetUrl, headers, params);
       } catch (error: any) {
         console.error("Download proxy error:", error.message);
         return h.response({ error: "Failed to proxy download" }).code(500);

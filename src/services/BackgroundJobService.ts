@@ -6,9 +6,10 @@ import { logger } from "@/utils/logger";
 
 const EPG_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const CATALOG_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+const BACKFILL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const CAROUSEL_UPDATE_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const IDLE_THRESHOLD_MS = 30 * 1000;
-const CHECK_INTERVAL_MS = 15 * 60 * 1000;
+const CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
 class BackgroundJobService {
   private interval: NodeJS.Timeout | null = null;
@@ -86,7 +87,14 @@ class BackgroundJobService {
 
   private async checkAndSyncCatalog() {
     const now = Date.now();
-    if (now - this.lastCatalogSyncMs < CATALOG_SYNC_INTERVAL_MS) return;
+    const status = await catalogSyncService.getStatus().catch(() => null);
+    const needsBackfill = Boolean(
+      status && (!status.backfill?.movieDone || !status.backfill?.seriesDone)
+    );
+    const requiredInterval = needsBackfill
+      ? BACKFILL_SYNC_INTERVAL_MS
+      : CATALOG_SYNC_INTERVAL_MS;
+    if (now - this.lastCatalogSyncMs < requiredInterval) return;
     if (!serverManager.getProvider().isIdle(IDLE_THRESHOLD_MS)) {
       logger.debug("[BackgroundJobService] Catalog sync deferred — server busy");
       return;

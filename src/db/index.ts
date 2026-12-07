@@ -32,6 +32,8 @@ export async function initDB() {
   try {
     await sequelize.authenticate();
     await sequelize.query("PRAGMA journal_mode = WAL;");
+    await sequelize.query("PRAGMA synchronous = NORMAL;");
+    await sequelize.query("PRAGMA temp_store = MEMORY;");
     await sequelize.query("PRAGMA busy_timeout = 10000;");
     console.log("Database connection has been established successfully.");
 
@@ -159,6 +161,32 @@ export async function initDB() {
       }
     } catch {
       // Ignore backfill errors on empty/fresh DB
+    }
+
+    // Ensure hot composite indexes exist on pre-existing SQLite tables
+    const compositeIndexes = [
+      "CREATE INDEX IF NOT EXISTS `catalog_items_profile_adult_added` ON `catalog_items` (`profileId`, `isAdult`, `addedOrder`);",
+      "CREATE INDEX IF NOT EXISTS `catalog_items_profile_adult_cat_added` ON `catalog_items` (`profileId`, `isAdult`, `categoryId`, `addedOrder`);",
+      "CREATE INDEX IF NOT EXISTS `content_cache_profile_expires` ON `content_cache` (`profileId`, `expiresAt`);",
+      "CREATE INDEX IF NOT EXISTS `content_cache_expires` ON `content_cache` (`expiresAt`);",
+      "CREATE INDEX IF NOT EXISTS `user_progress_user_profile_updated` ON `user_progress` (`userId`, `profileId`, `updatedAt`);",
+      "CREATE INDEX IF NOT EXISTS `channels_profile_genre` ON `channels` (`profileId`, `tv_genre_id`);",
+      "CREATE INDEX IF NOT EXISTS `channels_profile_censored` ON `channels` (`profileId`, `censored`);",
+      "CREATE INDEX IF NOT EXISTS `genres_profile_type` ON `genres` (`profileId`, `type`);",
+    ];
+    for (const sql of compositeIndexes) {
+      try {
+        await sequelize.query(sql);
+      } catch {
+        // Ignore if table/column is missing during initial bootstrap
+      }
+    }
+
+    // Prune expired content_cache rows on startup to keep database size bounded
+    try {
+      await sequelize.query("DELETE FROM `content_cache` WHERE `expiresAt` < datetime('now');");
+    } catch {
+      // Ignore on fresh DB
     }
 
   } catch (error) {

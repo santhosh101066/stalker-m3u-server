@@ -20,6 +20,12 @@ import {
     {
       fields: ["profileId", "mediaType", "title"],
     },
+    {
+      fields: ["profileId", "isAdult", "addedOrder"],
+    },
+    {
+      fields: ["profileId", "isAdult", "categoryId", "addedOrder"],
+    },
   ],
 })
 export class CatalogItem extends Model {

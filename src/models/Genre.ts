@@ -12,6 +12,11 @@ export type GenreType = "channel" | "movie" | "series";
 @Table({
     tableName: "genres",
     timestamps: true,
+    indexes: [
+        {
+            fields: ["profileId", "type"],
+        },
+    ],
 })
 export class Genre extends Model {
     @PrimaryKey

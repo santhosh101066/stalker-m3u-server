@@ -10,10 +10,10 @@ import { serverManager } from "@/serverManager";
 import { notificationService } from "@/services/NotificationService";
 import { logger } from "@/utils/logger";
 
-const PAGE_DELAY_MS = 350;
+const PAGE_DELAY_MS = 200;
 const MAX_INCREMENTAL_PAGES = 10;
-const BACKFILL_PAGES_PER_RUN = 15;
-const MAX_FULL_PAGES_PER_TYPE = 1000;
+const BACKFILL_PAGES_PER_RUN = 60;
+const MAX_FULL_PAGES_PER_TYPE = 3000;
 
 export interface CatalogBackfillState {
   moviePage: number;
@@ -156,66 +156,71 @@ class CatalogSyncService {
       data: any;
     }> = [];
 
-    await CatalogItem.sequelize!.transaction(async (transaction) => {
-      for (let idx = 0; idx < items.length; idx++) {
-        const item = items[idx];
-        if (!item?.id) continue;
-        const extId = String(item.id);
-        const hasExplicitSeriesFlag =
-          item.is_series !== undefined && item.is_series !== null;
-        const isSeriesItem = hasExplicitSeriesFlag
-          ? item.is_series == 1 ||
-            item.is_series === "1" ||
-            item.is_series === true ||
-            (Array.isArray(item.series) && item.series.length > 0)
-          : mediaType === "series" ||
-            (Array.isArray(item.series) && item.series.length > 0);
-        const resolvedMediaType: "movie" | "series" = isSeriesItem ? "series" : "movie";
-        const isNew = !existingSet.has(`${resolvedMediaType}:${extId}`);
-        if (isNew) {
-          if (isSeriesItem) newSeries++;
-          else newMovies++;
-        }
+    const rowsToUpsertMap = new Map<string, any>();
 
-        const categoryId = String(
-          item.category_id ?? item.cat_id ?? fallbackCategoryId ?? "*"
-        );
-        const title = String(item.name || item.title || "").trim();
-        const addedOrder = parseAddedOrder(item, page, idx);
-        const isAdult = item.censored == 1 || String(item.censored) === "1";
-
-        if (isNew && !isAdult && title && newSamples.length < 15) {
-          newSamples.push({
-            externalId: extId,
-            mediaType: resolvedMediaType,
-            title,
-            categoryId,
-            data: {
-              ...item,
-              id: extId,
-              title,
-              name: item.name || title,
-              is_series: isSeriesItem ? 1 : 0,
-              category_id: categoryId,
-            },
-          });
-        }
-
-        await CatalogItem.upsert(
-          {
-            profileId,
-            mediaType: resolvedMediaType,
-            externalId: extId,
-            categoryId,
-            title,
-            addedOrder,
-            isAdult,
-            data: item,
-          },
-          { transaction }
-        );
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      if (!item?.id) continue;
+      const extId = String(item.id);
+      const hasExplicitSeriesFlag =
+        item.is_series !== undefined && item.is_series !== null;
+      const isSeriesItem = hasExplicitSeriesFlag
+        ? item.is_series == 1 ||
+          item.is_series === "1" ||
+          item.is_series === true ||
+          (Array.isArray(item.series) && item.series.length > 0)
+        : mediaType === "series" ||
+          (Array.isArray(item.series) && item.series.length > 0);
+      const resolvedMediaType: "movie" | "series" = isSeriesItem ? "series" : "movie";
+      const key = `${resolvedMediaType}:${extId}`;
+      const isNew = !existingSet.has(key) && !rowsToUpsertMap.has(key);
+      if (isNew) {
+        if (isSeriesItem) newSeries++;
+        else newMovies++;
       }
-    });
+
+      const categoryId = String(
+        item.category_id ?? item.cat_id ?? fallbackCategoryId ?? "*"
+      );
+      const title = String(item.name || item.title || "").trim();
+      const addedOrder = parseAddedOrder(item, page, idx);
+      const isAdult = item.censored == 1 || String(item.censored) === "1";
+
+      if (isNew && !isAdult && title && newSamples.length < 15) {
+        newSamples.push({
+          externalId: extId,
+          mediaType: resolvedMediaType,
+          title,
+          categoryId,
+          data: {
+            ...item,
+            id: extId,
+            title,
+            name: item.name || title,
+            is_series: isSeriesItem ? 1 : 0,
+            category_id: categoryId,
+          },
+        });
+      }
+
+      rowsToUpsertMap.set(key, {
+        profileId,
+        mediaType: resolvedMediaType,
+        externalId: extId,
+        categoryId,
+        title,
+        addedOrder,
+        isAdult,
+        data: item,
+      });
+    }
+
+    const rowsToUpsert = Array.from(rowsToUpsertMap.values());
+    if (rowsToUpsert.length > 0) {
+      await CatalogItem.bulkCreate(rowsToUpsert, {
+        updateOnDuplicate: ["categoryId", "title", "addedOrder", "isAdult", "data"],
+      });
+    }
 
     return { newMovies, newSeries, totalNew: newMovies + newSeries, newSamples };
   }
@@ -557,7 +562,12 @@ class CatalogSyncService {
           `[CatalogSync] [${mediaType}] Backfill page ${page} failed (${consecutiveErrors}/3): ${err?.message || err}`
         );
         if (consecutiveErrors >= 3) {
-          logger.warn(`[CatalogSync] [${mediaType}] Skipping remaining backfill batch due to repeated failures`);
+          if (mediaType === "series" && pagesFetched === 0 && currentPage === 1) {
+            logger.warn(`[CatalogSync] [series] Portal series endpoint unavailable on page 1; marking series backfill done`);
+            done = true;
+          } else {
+            logger.warn(`[CatalogSync] [${mediaType}] Skipping remaining backfill batch due to repeated failures`);
+          }
           break;
         }
         await sleep(PAGE_DELAY_MS);

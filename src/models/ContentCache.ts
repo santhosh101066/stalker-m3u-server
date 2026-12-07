@@ -2,7 +2,15 @@ import { Model, Table, Column, DataType, PrimaryKey } from "sequelize-typescript
 
 @Table({
   tableName: "content_cache",
-  timestamps: true
+  timestamps: true,
+  indexes: [
+    {
+      fields: ["profileId", "expiresAt"],
+    },
+    {
+      fields: ["expiresAt"],
+    },
+  ],
 })
 export class ContentCache extends Model {
     @PrimaryKey

@@ -3,6 +3,11 @@ import { Table, Column, Model, DataType, PrimaryKey, Index } from "sequelize-typ
 @Table({
     tableName: "user_progress",
     timestamps: true,
+    indexes: [
+        {
+            fields: ["userId", "profileId", "updatedAt"],
+        },
+    ],
 })
 export class UserProgress extends Model {
     @PrimaryKey

@@ -10,6 +10,14 @@ import {
 @Table({
     tableName: "channels",
     timestamps: true,
+    indexes: [
+        {
+            fields: ["profileId", "tv_genre_id"],
+        },
+        {
+            fields: ["profileId", "censored"],
+        },
+    ],
 })
 export class Channel extends Model {
     @PrimaryKey
