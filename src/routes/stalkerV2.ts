@@ -1141,6 +1141,28 @@ export const stalkerV2: ServerRoute[] = [
           };
 
           if (isHls) {
+            // Verify the m3u8 playlist is reachable (tiny text response) before spawning ffmpeg
+            try {
+              const m3u8Check = await httpClient.get(targetUrl, {
+                headers: streamHeaders,
+                responseType: "text",
+                timeout: 8000,
+                validateStatus: () => true,
+                skipRetry: true,
+              } as any);
+              if (
+                m3u8Check.status >= 400 ||
+                typeof m3u8Check.data !== "string" ||
+                !m3u8Check.data.includes("#EXTM3U")
+              ) {
+                console.warn(`[Download] HLS playlist check failed (${m3u8Check.status}) for ${targetUrl}`);
+                return h.response({ error: `Upstream returned ${m3u8Check.status}` }).code(m3u8Check.status >= 400 ? m3u8Check.status : 502);
+              }
+            } catch (err: any) {
+              console.warn(`[Download] HLS playlist check error for ${targetUrl}: ${err?.message}`);
+              return h.response({ error: "HLS playlist unreachable" }).code(502);
+            }
+
             const passThrough = new PassThrough();
             const headerLines = Object.entries(streamHeaders)
               .map(([k, v]) => `${k}: ${v}`)
