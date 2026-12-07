@@ -1128,23 +1128,29 @@ export const stalkerV2: ServerRoute[] = [
 
         const streamDirectOrHls = async (
           targetUrl: string,
-          headers: Record<string, string>,
-          params: Record<string, any> = {}
+          headers: Record<string, string>
         ) => {
           const isHls =
             targetUrl.toLowerCase().includes(".m3u8") ||
             targetUrl.toLowerCase().includes("index.m3u8");
 
+          const streamHeaders: Record<string, string> = {
+            "User-Agent": "VLC/3.0.16 LibVLC/3.0.16",
+            Accept: "*/*",
+            ...headers,
+          };
+
           if (isHls) {
             const passThrough = new PassThrough();
-            const headerLines = Object.entries(headers)
+            const headerLines = Object.entries(streamHeaders)
               .map(([k, v]) => `${k}: ${v}`)
               .join("\r\n");
             const ffArgs = [
               "-y",
               "-loglevel",
               "error",
-              ...(headerLines ? ["-headers", `${headerLines}\r\n`] : []),
+              "-headers",
+              `${headerLines}\r\n`,
               "-i",
               targetUrl,
               "-c",
@@ -1157,7 +1163,9 @@ export const stalkerV2: ServerRoute[] = [
             ];
             const ff = spawn("ffmpeg", ffArgs);
             ff.stdout.pipe(passThrough);
-            ff.stderr.on("data", () => {});
+            ff.stderr.on("data", (d) => {
+              console.warn("[Download ffmpeg]", d.toString().trim());
+            });
             ff.on("error", (err) => {
               passThrough.destroy(err);
             });
@@ -1177,24 +1185,22 @@ export const stalkerV2: ServerRoute[] = [
               .code(200);
           }
 
-          const reqHeaders: Record<string, string> = { ...headers };
           if (request.headers.range) {
-            reqHeaders["Range"] = String(request.headers.range);
+            streamHeaders["Range"] = String(request.headers.range);
           }
 
-          const response = await axios({
-            method: "get",
-            url: targetUrl,
-            headers: reqHeaders,
-            params,
+          const response = await httpClient.get(targetUrl, {
+            headers: streamHeaders,
             responseType: "stream",
             maxRedirects: 5,
-            timeout: 30000,
+            timeout: 0,
             validateStatus: () => true,
-          });
+            skipRetry: true,
+          } as any);
 
           if (response.status >= 400) {
             response.data?.destroy?.();
+            console.warn(`[Download] Upstream returned ${response.status} for ${targetUrl}`);
             return h.response({ error: `Upstream returned ${response.status}` }).code(response.status);
           }
 
@@ -1261,34 +1267,44 @@ export const stalkerV2: ServerRoute[] = [
               return "";
             };
 
-            const config = stalker._getAxiosRequestConfig({}, token || "");
+            const portalConfig = stalker._getAxiosRequestConfig({}, token || "");
+            const isPortalUrl = (u: string) =>
+              u.startsWith(stalker.getBaseUrl()) || u.includes("get_download_link.php");
 
             // Try download=1 first with lightweight stream range probe (no full-file buffering)
             const downloadUrl = await tryResolve(1);
             if (downloadUrl) {
               try {
-                const probe = await axios({
-                  method: "get",
-                  url: downloadUrl,
-                  headers: { ...config.headers, Range: "bytes=0-1" },
-                  params: config.params,
+                const probe = await httpClient.get(downloadUrl, {
+                  headers: {
+                    ...(isPortalUrl(downloadUrl) ? portalConfig.headers : { "User-Agent": "VLC/3.0.16 LibVLC/3.0.16" }),
+                    Range: "bytes=0-1",
+                  },
+                  ...(isPortalUrl(downloadUrl) ? { params: portalConfig.params } : {}),
                   responseType: "stream",
                   timeout: 8000,
                   validateStatus: () => true,
-                });
+                  skipRetry: true,
+                } as any);
                 probe.data?.destroy?.();
                 if (probe.status === 200 || probe.status === 206) {
-                  return await streamDirectOrHls(downloadUrl, config.headers, config.params);
+                  return await streamDirectOrHls(
+                    downloadUrl,
+                    isPortalUrl(downloadUrl) ? (portalConfig.headers as Record<string, string>) : {}
+                  );
                 }
               } catch {
                 // Fall through to play mode
               }
             }
 
-            // Fallback: play mode (download=0)
+            // Fallback: play mode (download=0) — exact same stream URL used by the video player
             const playUrl = await tryResolve(0);
             if (playUrl) {
-              return await streamDirectOrHls(playUrl, config.headers, config.params);
+              return await streamDirectOrHls(
+                playUrl,
+                isPortalUrl(playUrl) ? (portalConfig.headers as Record<string, string>) : {}
+              );
             }
 
             return h.response({ error: "Failed to resolve stream link for download" }).code(404);
@@ -1324,7 +1340,6 @@ export const stalkerV2: ServerRoute[] = [
 
         let targetUrl = path;
         let headers: Record<string, string> = {};
-        let params: Record<string, any> = {};
 
         if (initialConfig.providerType === "stalker") {
           const stalker = provider as any;
@@ -1333,9 +1348,10 @@ export const stalkerV2: ServerRoute[] = [
             token = await stalker.getToken(false);
           }
           targetUrl = resolveStalkerUrl(stalker, path);
-          const config = stalker._getAxiosRequestConfig({}, token || "");
-          headers = config.headers;
-          params = config.params || {};
+          if (targetUrl.startsWith(stalker.getBaseUrl())) {
+            const config = stalker._getAxiosRequestConfig({}, token || "");
+            headers = (config.headers as Record<string, string>) || {};
+          }
         } else {
           if (path.startsWith("/")) {
             targetUrl = `http://${initialConfig.hostname}:${initialConfig.port}${path}`;
@@ -1345,7 +1361,7 @@ export const stalkerV2: ServerRoute[] = [
           };
         }
 
-        return await streamDirectOrHls(targetUrl, headers, params);
+        return await streamDirectOrHls(targetUrl, headers);
       } catch (error: any) {
         console.error("Download proxy error:", error.message);
         return h.response({ error: "Failed to proxy download" }).code(500);
