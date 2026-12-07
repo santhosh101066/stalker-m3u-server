@@ -213,7 +213,17 @@ const ADMIN_TOOLS: OpenAIToolDef[] = [
           payload: {
             type: "object",
             description:
-              "sync_catalog:{mode}, send_notification:{title,message,type}, resolve_error_report:{status,resolutionNotes,sendEmail}, toggle_user_active:{isActive}",
+              "Action payload: for send_notification pass {title, message, type ('info'|'warning'|'success'|'new_content')}; for sync_catalog pass {mode}; for resolve_error_report pass {status, resolutionNotes, sendEmail}; for toggle_user_active pass {isActive}.",
+            properties: {
+              mode: { type: "string", enum: ["incremental", "full"] },
+              title: { type: "string" },
+              message: { type: "string" },
+              type: { type: "string", enum: ["info", "warning", "success", "new_content"] },
+              status: { type: "string" },
+              resolutionNotes: { type: "string" },
+              sendEmail: { type: "boolean" },
+              isActive: { type: "boolean" },
+            },
           },
         },
         required: ["actionType", "label", "description"],
@@ -1665,9 +1675,20 @@ class AiChatService {
           } else if (actionType === "send_notification") {
             method = "POST";
             endpoint = "/api/admin/notifications";
-            if (!normalizedPayload.title || !normalizedPayload.message) {
+            const notifTitle = String(
+              normalizedPayload.title || args?.title || label || "Portal Update"
+            ).trim();
+            const notifMessage = String(
+              normalizedPayload.message || args?.message || description || ""
+            ).trim();
+            if (!notifMessage) {
               return { error: "send_notification requires title and message in payload" };
             }
+            normalizedPayload = {
+              title: notifTitle,
+              message: notifMessage,
+              type: String(normalizedPayload.type || args?.type || "info"),
+            };
           } else if (actionType === "resolve_error_report") {
             if (!targetId) return { error: "resolve_error_report requires targetId" };
             method = "PATCH";
@@ -1923,7 +1944,11 @@ class AiChatService {
         case "admin_list_users":
           return `Loaded ${result?.count ?? 0} user(s)`;
         case "propose_admin_action":
-          return result?.proposed ? "Action proposal ready for review" : "Action proposal skipped";
+          return result?.proposed
+            ? "Action proposal ready for review"
+            : result?.error
+              ? `Action skipped: ${result.error}`
+              : "Action proposal skipped";
         default:
           return `Completed ${name}`;
       }
@@ -2056,9 +2081,20 @@ class AiChatService {
           } else if (actionType === "send_notification") {
             method = "POST";
             endpoint = "/api/admin/notifications";
-            if (!normalizedPayload.title || !normalizedPayload.message) {
+            const notifTitle = String(
+              normalizedPayload.title || args?.title || label || "Portal Update"
+            ).trim();
+            const notifMessage = String(
+              normalizedPayload.message || args?.message || description || ""
+            ).trim();
+            if (!notifMessage) {
               return { error: "send_notification requires title and message in payload" };
             }
+            normalizedPayload = {
+              title: notifTitle,
+              message: notifMessage,
+              type: String(normalizedPayload.type || args?.type || "info"),
+            };
           } else if (actionType === "resolve_error_report") {
             if (!targetId) return { error: "resolve_error_report requires targetId" };
             method = "PATCH";
