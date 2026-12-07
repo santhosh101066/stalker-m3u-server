@@ -1148,7 +1148,9 @@ export const stalkerV2: ServerRoute[] = [
             const ffArgs = [
               "-y",
               "-loglevel",
-              "error",
+              "warning",
+              "-user_agent",
+              streamHeaders["User-Agent"] || "VLC/3.0.16 LibVLC/3.0.16",
               "-headers",
               `${headerLines}\r\n`,
               "-i",
@@ -1277,36 +1279,26 @@ export const stalkerV2: ServerRoute[] = [
             const attemptDownloadOrPlay = async (lp: { series: string; id: number; cmd?: string }) => {
               const downloadUrl = await tryResolveWith(lp, 1);
               if (downloadUrl) {
-                try {
-                  const probe = await httpClient.get(downloadUrl, {
-                    headers: {
-                      ...(isPortalUrl(downloadUrl) ? portalConfig.headers : { "User-Agent": "VLC/3.0.16 LibVLC/3.0.16" }),
-                      Range: "bytes=0-1",
-                    },
-                    ...(isPortalUrl(downloadUrl) ? { params: portalConfig.params } : {}),
-                    responseType: "stream",
-                    timeout: 8000,
-                    validateStatus: () => true,
-                    skipRetry: true,
-                  } as any);
-                  probe.data?.destroy?.();
-                  if (probe.status === 200 || probe.status === 206) {
-                    return await streamDirectOrHls(
-                      downloadUrl,
-                      isPortalUrl(downloadUrl) ? (portalConfig.headers as Record<string, string>) : {}
-                    );
-                  }
-                } catch {
-                  // Fall through to play mode
+                console.log(`[Download] Trying download=1 URL for id=${lp.id}: ${downloadUrl}`);
+                const res = await streamDirectOrHls(
+                  downloadUrl,
+                  isPortalUrl(downloadUrl) ? (portalConfig.headers as Record<string, string>) : {}
+                );
+                if (res && (res as any).statusCode < 400) {
+                  return res;
                 }
               }
 
               const playUrl = await tryResolveWith(lp, 0);
               if (playUrl) {
-                return await streamDirectOrHls(
+                console.log(`[Download] Trying download=0 URL for id=${lp.id}: ${playUrl}`);
+                const res = await streamDirectOrHls(
                   playUrl,
                   isPortalUrl(playUrl) ? (portalConfig.headers as Record<string, string>) : {}
                 );
+                if (res && (res as any).statusCode < 400) {
+                  return res;
+                }
               }
               return null;
             };
