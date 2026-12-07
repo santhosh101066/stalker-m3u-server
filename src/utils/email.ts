@@ -683,7 +683,13 @@ export async function sendDownloadReadyEmail(data: DownloadReadyEmailData): Prom
   };
 
   const sizeLabel = formatBytes(data.fileSize);
-  const expiryLabel = data.expiresAt ? data.expiresAt.toUTCString() : "36 hours";
+  const expiryLabel = data.expiresAt
+    ? `${data.expiresAt.toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        dateStyle: "medium",
+        timeStyle: "short",
+      })} IST`
+    : "36 hours";
 
   const mailOptions = {
     from,
