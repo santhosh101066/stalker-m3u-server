@@ -1241,16 +1241,19 @@ export const stalkerV2: ServerRoute[] = [
             }
 
             const isSeriesBool = isSeries === "1" || isSeries === "true";
-            const linkParams = {
+            let resolvedLinkParams = {
               series: series || "0",
               id: Number(id),
               cmd,
             };
 
-            const tryResolve = async (downloadFlag: number) => {
+            const tryResolveWith = async (
+              lp: { series: string; id: number; cmd?: string },
+              downloadFlag: number
+            ) => {
               if (isSeriesBool) {
                 const sRes = await stalker
-                  .getSeriesLink({ ...linkParams, download: downloadFlag })
+                  .getSeriesLink({ ...lp, download: downloadFlag })
                   .catch(() => null);
                 const sUrl = sRes?.js?.cmd || sRes?.cmd;
                 if (sUrl && !String(sUrl).includes("nothing_to_play") && sRes?.js?.error !== "nothing_to_play") {
@@ -1258,7 +1261,7 @@ export const stalkerV2: ServerRoute[] = [
                 }
               }
               const mRes = await stalker
-                .getMovieLink({ ...linkParams, download: downloadFlag })
+                .getMovieLink({ ...lp, download: downloadFlag })
                 .catch(() => null);
               const mUrl = mRes?.js?.cmd || mRes?.cmd;
               if (mUrl && !String(mUrl).includes("nothing_to_play") && mRes?.js?.error !== "nothing_to_play") {
@@ -1271,40 +1274,70 @@ export const stalkerV2: ServerRoute[] = [
             const isPortalUrl = (u: string) =>
               u.startsWith(stalker.getBaseUrl()) || u.includes("get_download_link.php");
 
-            // Try download=1 first with lightweight stream range probe (no full-file buffering)
-            const downloadUrl = await tryResolve(1);
-            if (downloadUrl) {
-              try {
-                const probe = await httpClient.get(downloadUrl, {
-                  headers: {
-                    ...(isPortalUrl(downloadUrl) ? portalConfig.headers : { "User-Agent": "VLC/3.0.16 LibVLC/3.0.16" }),
-                    Range: "bytes=0-1",
-                  },
-                  ...(isPortalUrl(downloadUrl) ? { params: portalConfig.params } : {}),
-                  responseType: "stream",
-                  timeout: 8000,
-                  validateStatus: () => true,
-                  skipRetry: true,
-                } as any);
-                probe.data?.destroy?.();
-                if (probe.status === 200 || probe.status === 206) {
-                  return await streamDirectOrHls(
-                    downloadUrl,
-                    isPortalUrl(downloadUrl) ? (portalConfig.headers as Record<string, string>) : {}
-                  );
+            const attemptDownloadOrPlay = async (lp: { series: string; id: number; cmd?: string }) => {
+              const downloadUrl = await tryResolveWith(lp, 1);
+              if (downloadUrl) {
+                try {
+                  const probe = await httpClient.get(downloadUrl, {
+                    headers: {
+                      ...(isPortalUrl(downloadUrl) ? portalConfig.headers : { "User-Agent": "VLC/3.0.16 LibVLC/3.0.16" }),
+                      Range: "bytes=0-1",
+                    },
+                    ...(isPortalUrl(downloadUrl) ? { params: portalConfig.params } : {}),
+                    responseType: "stream",
+                    timeout: 8000,
+                    validateStatus: () => true,
+                    skipRetry: true,
+                  } as any);
+                  probe.data?.destroy?.();
+                  if (probe.status === 200 || probe.status === 206) {
+                    return await streamDirectOrHls(
+                      downloadUrl,
+                      isPortalUrl(downloadUrl) ? (portalConfig.headers as Record<string, string>) : {}
+                    );
+                  }
+                } catch {
+                  // Fall through to play mode
                 }
-              } catch {
-                // Fall through to play mode
               }
-            }
 
-            // Fallback: play mode (download=0) — exact same stream URL used by the video player
-            const playUrl = await tryResolve(0);
-            if (playUrl) {
-              return await streamDirectOrHls(
-                playUrl,
-                isPortalUrl(playUrl) ? (portalConfig.headers as Record<string, string>) : {}
-              );
+              const playUrl = await tryResolveWith(lp, 0);
+              if (playUrl) {
+                return await streamDirectOrHls(
+                  playUrl,
+                  isPortalUrl(playUrl) ? (portalConfig.headers as Record<string, string>) : {}
+                );
+              }
+              return null;
+            };
+
+            // First try with the provided id/cmd
+            const directResult = await attemptDownloadOrPlay(resolvedLinkParams);
+            if (directResult) return directResult;
+
+            // If that failed (e.g. id was the movie/episode card ID rather than the playable file ID),
+            // drill down via getMovies({ movieId: id }) to resolve the child playable file item
+            try {
+              const childRes = await stalker.getMovies({
+                category: "*",
+                page: 1,
+                movieId: Number(id),
+                seasonId: 0,
+                episodeId: 0,
+                search: "",
+              });
+              const childItem = childRes?.js?.data?.[0];
+              if (childItem?.id && String(childItem.id) !== String(id)) {
+                resolvedLinkParams = {
+                  series: series || "0",
+                  id: Number(childItem.id),
+                  cmd: childItem.cmd || cmd,
+                };
+                const childResult = await attemptDownloadOrPlay(resolvedLinkParams);
+                if (childResult) return childResult;
+              }
+            } catch {
+              // Ignore drilldown failure
             }
 
             return h.response({ error: "Failed to resolve stream link for download" }).code(404);
