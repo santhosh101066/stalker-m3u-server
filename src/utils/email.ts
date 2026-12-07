@@ -642,6 +642,87 @@ export async function sendIssueResolvedEmail(data: IssueResolvedData): Promise<b
   }
 }
 
+export interface DownloadReadyEmailData {
+  to: string;
+  title: string;
+  fileName: string;
+  fileSize?: number | null;
+  downloadUrl: string;
+  expiresAt?: Date | null;
+}
+
+export async function sendDownloadReadyEmail(data: DownloadReadyEmailData): Promise<boolean> {
+  const host = process.env.SMTP_HOST;
+  const port = Number(process.env.SMTP_PORT || 587);
+  const user = process.env.SMTP_USER;
+  const pass = process.env.SMTP_PASS;
+  const from = process.env.SMTP_FROM || `"Stalker Portal" <${user}>`;
+
+  if (!host || !user || !pass || !data.to) {
+    console.warn("SMTP Warning: Mail server or recipient is not configured. Download ready email skipped.");
+    return false;
+  }
+
+  const transporter = nodemailer.createTransport({
+    host,
+    port,
+    secure: port === 465,
+    auth: { user, pass },
+  });
+
+  const formatBytes = (bytes?: number | null) => {
+    if (!bytes || bytes <= 0) return "Unknown size";
+    const units = ["B", "KB", "MB", "GB"];
+    let i = 0;
+    let val = bytes;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i++;
+    }
+    return `${val.toFixed(i >= 2 ? 2 : 0)} ${units[i]}`;
+  };
+
+  const sizeLabel = formatBytes(data.fileSize);
+  const expiryLabel = data.expiresAt ? data.expiresAt.toUTCString() : "36 hours";
+
+  const mailOptions = {
+    from,
+    to: data.to,
+    subject: `Download Ready: ${data.title}`,
+    text: `Your download "${data.title}" (${sizeLabel}) is ready.\n\nFile: ${data.fileName}\nDownload Link: ${data.downloadUrl}\nExpires: ${expiryLabel}`,
+    html: `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 24px; color: #1e293b; max-width: 560px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff;">
+        <h2 style="color: #059669; margin-top: 0; font-size: 20px;">Your Download is Ready</h2>
+        <p style="font-size: 15px; line-height: 1.5; color: #334155;">
+          <strong>${escapeHtml(data.title)}</strong> has finished downloading and remuxing.
+        </p>
+        <div style="background-color: #f8fafc; padding: 14px 16px; border-radius: 10px; border: 1px solid #e2e8f0; margin: 18px 0; font-size: 13px; color: #475569;">
+          <p style="margin: 0 0 6px 0;"><strong>File:</strong> ${escapeHtml(data.fileName)}</p>
+          <p style="margin: 0 0 6px 0;"><strong>Size:</strong> ${escapeHtml(sizeLabel)}</p>
+          <p style="margin: 0;"><strong>Link Expires:</strong> ${escapeHtml(expiryLabel)}</p>
+        </div>
+        <div style="margin: 24px 0;">
+          <a href="${escapeHtml(data.downloadUrl)}" style="display: inline-block; background-color: #2563eb; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; padding: 12px 22px; border-radius: 10px;">
+            Download File
+          </a>
+        </div>
+        <p style="font-size: 12px; color: #64748b; word-break: break-all;">
+          Direct link: <a href="${escapeHtml(data.downloadUrl)}" style="color: #2563eb;">${escapeHtml(data.downloadUrl)}</a>
+        </p>
+      </div>
+    `,
+  };
+
+  try {
+    await transporter.sendMail(mailOptions);
+    console.log(`Download ready email sent to ${data.to} for "${data.title}"`);
+    return true;
+  } catch (error) {
+    console.error(`Failed to send download ready email to ${data.to}:`, error);
+    return false;
+  }
+}
+
 function escapeHtml(text: string): string {
   if (!text) return "";
   return String(text)

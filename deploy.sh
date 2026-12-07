@@ -127,7 +127,7 @@ function deploy_remote() {
   REMOTE_USER_HOME=$(ssh "$REMOTE_HOST" "echo \$HOME")
   REMOTE_DATA_DIR="${REMOTE_USER_HOME}/stalker-data/${IMAGE_NAME}"
 
-  ssh "$REMOTE_HOST" "sudo mkdir -p ${REMOTE_DATA_DIR}/uploads && sudo chmod -R 777 ${REMOTE_DATA_DIR} || true"
+  ssh "$REMOTE_HOST" "sudo mkdir -p ${REMOTE_DATA_DIR}/uploads ${REMOTE_DATA_DIR}/downloads && sudo chmod -R 777 ${REMOTE_DATA_DIR} || true"
   if [ -d ./uploads ]; then
     echo "📤 Syncing local uploads to remote..."
     scp -r ./uploads/. "$REMOTE_HOST:${REMOTE_DATA_DIR}/uploads/" || true

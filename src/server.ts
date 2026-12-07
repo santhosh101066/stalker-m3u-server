@@ -32,6 +32,7 @@ import { notificationRoutes } from "./routes/notifications";
 import { aiChatRoutes } from "./routes/aiChat";
 import { socketService } from "./services/SocketService";
 import { catalogSyncService } from "./services/CatalogSyncService";
+import { downloadQueueService } from "./services/DownloadQueueService";
 import { notificationService } from "./services/NotificationService";
 import { User } from "./models/User";
 
@@ -58,6 +59,8 @@ const init = async () => {
   // Explicitly initialize provider after loading the active profile from DB,
   // since serverManager initialized itself with default config at import time.
   serverManager.initProvider();
+
+  await downloadQueueService.init();
 
   const server = Hapi.server({
     ...serverConfig,
@@ -122,7 +125,8 @@ const init = async () => {
       path.startsWith("/api/vod/") ||
       path.startsWith("/api/user/report-error") ||
       path.startsWith("/api/clear-cache") ||
-      path.startsWith("/api/v2/download") ||
+      path === "/api/v2/download" ||
+      (path.startsWith("/api/v2/downloads/") && path.endsWith("/file")) ||
       path.startsWith("/live.m3u8") ||
       path.startsWith("/player/") ||
       path.startsWith("/live/") ||

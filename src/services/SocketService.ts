@@ -158,6 +158,10 @@ class SocketService {
   }) {
     this.io?.emit("notification:new", notification);
   }
+
+  public broadcastDownloadProgress(job: Record<string, any>) {
+    this.io?.emit("download:progress", job);
+  }
 }
 
 export const socketService = new SocketService();

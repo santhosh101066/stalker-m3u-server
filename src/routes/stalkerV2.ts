@@ -23,7 +23,8 @@ import { getEpgCache, getOrFetchChannelsEpg } from "@/utils/epg";
 import { User } from "@/models/User";
 import { authCheck } from "@/utils/jwt";
 import { getProxiedUrl } from "@/routes/proxy";
-import { writeFileSync } from "fs";
+import { writeFileSync, createReadStream, statSync, existsSync } from "fs";
+import { downloadQueueService } from "@/services/DownloadQueueService";
 
 const CACHE_DURATION_MS = 4 * 60 * 60 * 1000; // Exact 4 Hours Configuration Window
 
@@ -1448,6 +1449,164 @@ export const stalkerV2: ServerRoute[] = [
         return h.response({ success: true, ...result });
       } catch (err: any) {
         return h.response({ success: false, error: err?.message || "Sync failed" }).code(500);
+      }
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/v2/downloads",
+    handler: async (request, h) => {
+      try {
+        const user = (request.plugins as any).user as { userId?: number; email?: string } | undefined;
+        const body = (request.payload as any) || {};
+        const { id, isSeries, series, cmd, title, path: pathParam } = body;
+
+        if (!id && !pathParam && !cmd) {
+          return h.response({ error: "Missing media id, cmd, or path" }).code(400);
+        }
+
+        const proto = String(request.headers["x-forwarded-proto"] || request.server.info.protocol || "http").split(",")[0].trim();
+        const host = String(request.headers["x-forwarded-host"] || request.headers.host || request.info.host || "").split(",")[0].trim();
+        const publicOrigin = host ? `${proto}://${host}` : null;
+
+        let userEmail = user?.email || null;
+        if (!userEmail && user?.userId) {
+          const dbUser = await User.findByPk(user.userId).catch(() => null);
+          userEmail = dbUser?.email || null;
+        }
+
+        const result = await downloadQueueService.enqueue({
+          userId: user?.userId ?? null,
+          userEmail,
+          title: String(title || `media_${id || "download"}`),
+          mediaId: id !== undefined && id !== null ? String(id) : null,
+          isSeries: isSeries === 1 || isSeries === "1" || isSeries === true || isSeries === "true",
+          series: series !== undefined && series !== null ? String(series) : null,
+          cmd: cmd ? String(cmd) : null,
+          pathParam: pathParam ? String(pathParam) : null,
+          publicOrigin,
+        });
+
+        return h.response({ success: true, ...result }).code(result.deduplicated ? 200 : 201);
+      } catch (err: any) {
+        return h.response({ error: err?.message || "Failed to enqueue download" }).code(500);
+      }
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/v2/downloads",
+    handler: async (request, h) => {
+      try {
+        const user = (request.plugins as any).user as { userId?: number; role?: string } | undefined;
+        const isAdmin = user?.role === "admin";
+        const jobs = await downloadQueueService.listJobs(user?.userId ?? null, isAdmin);
+        return h.response({ success: true, jobs });
+      } catch (err: any) {
+        return h.response({ error: err?.message || "Failed to list downloads" }).code(500);
+      }
+    },
+  },
+  {
+    method: "DELETE",
+    path: "/api/v2/downloads/{jobId}",
+    handler: async (request, h) => {
+      try {
+        const user = (request.plugins as any).user as { userId?: number; role?: string } | undefined;
+        const { jobId } = request.params as { jobId: string };
+        const isAdmin = user?.role === "admin";
+        const removed = await downloadQueueService.cancelOrDeleteJob(
+          jobId,
+          user?.userId ?? null,
+          isAdmin
+        );
+        if (!removed) {
+          return h.response({ error: "Download job not found" }).code(404);
+        }
+        return h.response({ success: true });
+      } catch (err: any) {
+        return h.response({ error: err?.message || "Failed to delete download" }).code(500);
+      }
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/v2/downloads/{jobId}/file",
+    handler: async (request, h) => {
+      try {
+        const { jobId } = request.params as { jobId: string };
+        const { token } = request.query as { token?: string };
+
+        if (!token || !downloadQueueService.verifyDownloadToken(jobId, String(token))) {
+          return h.response({ error: "Invalid or expired download token" }).code(403);
+        }
+
+        const job = await downloadQueueService.getJob(jobId);
+        if (!job || job.status !== "ready" || !job.filePath || !existsSync(job.filePath)) {
+          return h.response({ error: "Download file expired or unavailable" }).code(410);
+        }
+
+        const stat = statSync(job.filePath);
+        const total = stat.size;
+        const fileName = (job.fileName || `media_${jobId}.mp4`).replace(/"/g, "");
+        const ext = fileName.toLowerCase();
+        const contentType = ext.endsWith(".mkv")
+          ? "video/x-matroska"
+          : ext.endsWith(".avi")
+          ? "video/x-msvideo"
+          : ext.endsWith(".ts")
+          ? "video/mp2t"
+          : "video/mp4";
+
+        const rangeHeader = request.headers.range;
+        if (rangeHeader) {
+          const match = String(rangeHeader).match(/^bytes=(\d*)-(\d*)$/);
+          if (!match) {
+            return h
+              .response({ error: "Invalid Range header" })
+              .header("Content-Range", `bytes */${total}`)
+              .code(416);
+          }
+          const start = match[1] ? parseInt(match[1], 10) : 0;
+          const end = match[2] ? parseInt(match[2], 10) : total - 1;
+          if (
+            Number.isNaN(start) ||
+            Number.isNaN(end) ||
+            start < 0 ||
+            end >= total ||
+            start > end
+          ) {
+            return h
+              .response({ error: "Range Not Satisfiable" })
+              .header("Content-Range", `bytes */${total}`)
+              .code(416);
+          }
+
+          const chunkSize = end - start + 1;
+          const stream = createReadStream(job.filePath, { start, end });
+          request.raw.req.on("close", () => stream.destroy());
+
+          return h
+            .response(stream)
+            .code(206)
+            .header("Content-Range", `bytes ${start}-${end}/${total}`)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", String(chunkSize))
+            .header("Content-Type", contentType)
+            .header("Content-Disposition", `attachment; filename="${fileName}"`);
+        }
+
+        const stream = createReadStream(job.filePath);
+        request.raw.req.on("close", () => stream.destroy());
+        return h
+          .response(stream)
+          .code(200)
+          .header("Accept-Ranges", "bytes")
+          .header("Content-Length", String(total))
+          .header("Content-Type", contentType)
+          .header("Content-Disposition", `attachment; filename="${fileName}"`);
+      } catch (err: any) {
+        return h.response({ error: err?.message || "Failed to serve download" }).code(500);
       }
     },
   },

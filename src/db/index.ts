@@ -14,11 +14,12 @@ import { ErrorReport } from "../models/ErrorReport";
 import { CatalogItem } from "../models/CatalogItem";
 import { CatalogEpisode } from "../models/CatalogEpisode";
 import { Notification } from "../models/Notification";
+import { DownloadJob } from "../models/DownloadJob";
 
 export const sequelize = new Sequelize({
   dialect: "sqlite",
   storage: process.env.DATABASE_PATH || path.join(process.cwd(), "database.sqlite"),
-  models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ContentCache, ErrorReport, CatalogItem, CatalogEpisode, Notification],
+  models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ContentCache, ErrorReport, CatalogItem, CatalogEpisode, Notification, DownloadJob],
   logging: false,
   pool: {
     max: 5,
@@ -173,6 +174,8 @@ export async function initDB() {
       "CREATE INDEX IF NOT EXISTS `channels_profile_genre` ON `channels` (`profileId`, `tv_genre_id`);",
       "CREATE INDEX IF NOT EXISTS `channels_profile_censored` ON `channels` (`profileId`, `censored`);",
       "CREATE INDEX IF NOT EXISTS `genres_profile_type` ON `genres` (`profileId`, `type`);",
+      "CREATE INDEX IF NOT EXISTS `download_jobs_status_created` ON `download_jobs` (`status`, `createdAt`);",
+      "CREATE INDEX IF NOT EXISTS `download_jobs_user_created` ON `download_jobs` (`userId`, `createdAt`);",
     ];
     for (const sql of compositeIndexes) {
       try {

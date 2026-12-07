@@ -2,6 +2,7 @@ import { fetchAndCacheEpg, getEpgCache } from "@/utils/epg";
 import { serverManager } from "@/serverManager";
 import { catalogSyncService } from "@/services/CatalogSyncService";
 import { carouselService } from "@/services/CarouselService";
+import { downloadQueueService } from "@/services/DownloadQueueService";
 import { logger } from "@/utils/logger";
 
 const EPG_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -79,6 +80,7 @@ class BackgroundJobService {
       await this.checkAndUpdateEpg();
       await this.checkAndSyncCatalog();
       await this.checkAndRefreshCarousel();
+      await downloadQueueService.cleanupExpiredAndDiskSpace();
       logger.info("[BackgroundJobService] Scheduled job tick completed.");
     } catch (err) {
       logger.error(`[BackgroundJobService] Error running jobs: ${err}`);
