@@ -1,0 +1,19 @@
+services:
+  stalker-server:
+    build:
+      context: .
+      args:
+        BUILD_UI: "true"
+        UI_REPO: https://github.com/santhosh101066/stalker-ui.git
+        UI_BRANCH: main
+    container_name: stalker-m3u-server
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - DATABASE_PATH=/app/data/database.sqlite
+    volumes:
+      - ./data:/app/data

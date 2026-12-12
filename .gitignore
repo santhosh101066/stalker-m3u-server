@@ -37,3 +37,8 @@ temp
 uploads
 data/
 downloads/
+.ui-cache/
+
+# Built UI assets (synced via Docker build or npm run ui:sync)
+public/*
+!public/stalker-logo.svg

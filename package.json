@@ -6,7 +6,8 @@
     "dev": "ts-node-dev --respawn --transpile-only -r tsconfig-paths/register src/server.ts",
     "build": "tsup",
     "start": "node dist/server.js",
-    "migrate": "ts-node -r tsconfig-paths/register src/utils/migration.ts"
+    "migrate": "ts-node -r tsconfig-paths/register src/utils/migration.ts",
+    "ui:sync": "node scripts/sync-ui.mjs"
   },
   "author": "",
   "license": "ISC",
