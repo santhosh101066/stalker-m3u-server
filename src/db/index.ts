@@ -9,7 +9,6 @@ import { EpgCache } from "../models/EpgCache";
 import { User } from "../models/User";
 import { DeviceCode } from "../models/DeviceCode";
 import { UserProgress } from "../models/UserProgress";
-import { ContentCache } from "../models/ContentCache";
 import { ErrorReport } from "../models/ErrorReport";
 import { CatalogItem } from "../models/CatalogItem";
 import { CatalogEpisode } from "../models/CatalogEpisode";
@@ -19,7 +18,7 @@ import { DownloadJob } from "../models/DownloadJob";
 export const sequelize = new Sequelize({
   dialect: "sqlite",
   storage: process.env.DATABASE_PATH || path.join(process.cwd(), "database.sqlite"),
-  models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ContentCache, ErrorReport, CatalogItem, CatalogEpisode, Notification, DownloadJob],
+  models: [Token, SystemConfig, ConfigProfile, Channel, Genre, EpgCache, User, DeviceCode, UserProgress, ErrorReport, CatalogItem, CatalogEpisode, Notification, DownloadJob],
   logging: false,
   pool: {
     max: 5,
@@ -36,20 +35,15 @@ export async function initDB() {
     await sequelize.query("PRAGMA synchronous = NORMAL;");
     await sequelize.query("PRAGMA temp_store = MEMORY;");
     await sequelize.query("PRAGMA busy_timeout = 10000;");
+    await sequelize.query("PRAGMA cache_size = -16000;");
+    await sequelize.query("PRAGMA mmap_size = 67108864;");
     console.log("Database connection has been established successfully.");
 
-    // Migrate content_cache: drop old table if it has the wrong PK (auto-increment id instead of cacheKey)
+    // Drop legacy content_cache table (volatile page cache now lives in NodeCache + Meilisearch)
     try {
-      const [columns] = await sequelize.query("PRAGMA table_info('content_cache');") as any;
-      if (columns && columns.length > 0) {
-        const pkColumn = columns.find((c: any) => c.pk === 1);
-        if (pkColumn && pkColumn.name !== "cacheKey") {
-          console.log("Migration: Recreating content_cache table with cacheKey as primary key...");
-          await sequelize.query("DROP TABLE `content_cache`;");
-        }
-      }
+      await sequelize.query("DROP TABLE IF EXISTS `content_cache`;");
     } catch {
-      // Table may not exist yet, sync() will create it
+      // Ignore
     }
 
     // Migrate user_progress: drop old table if it lacks profileId, or add missing structured columns BEFORE sync()
@@ -168,8 +162,6 @@ export async function initDB() {
     const compositeIndexes = [
       "CREATE INDEX IF NOT EXISTS `catalog_items_profile_adult_added` ON `catalog_items` (`profileId`, `isAdult`, `addedOrder`);",
       "CREATE INDEX IF NOT EXISTS `catalog_items_profile_adult_cat_added` ON `catalog_items` (`profileId`, `isAdult`, `categoryId`, `addedOrder`);",
-      "CREATE INDEX IF NOT EXISTS `content_cache_profile_expires` ON `content_cache` (`profileId`, `expiresAt`);",
-      "CREATE INDEX IF NOT EXISTS `content_cache_expires` ON `content_cache` (`expiresAt`);",
       "CREATE INDEX IF NOT EXISTS `user_progress_user_profile_updated` ON `user_progress` (`userId`, `profileId`, `updatedAt`);",
       "CREATE INDEX IF NOT EXISTS `channels_profile_genre` ON `channels` (`profileId`, `tv_genre_id`);",
       "CREATE INDEX IF NOT EXISTS `channels_profile_censored` ON `channels` (`profileId`, `censored`);",
@@ -185,11 +177,37 @@ export async function initDB() {
       }
     }
 
-    // Prune expired content_cache rows on startup to keep database size bounded
+    // Ensure SQLite FTS5 virtual table + triggers for fast zero-LIKE fallback search
     try {
-      await sequelize.query("DELETE FROM `content_cache` WHERE `expiresAt` < datetime('now');");
-    } catch {
-      // Ignore on fresh DB
+      await sequelize.query(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS `catalog_fts` USING fts5(title, content='catalog_items', content_rowid='id');"
+      );
+      await sequelize.query(`
+        CREATE TRIGGER IF NOT EXISTS catalog_items_ai AFTER INSERT ON catalog_items BEGIN
+          INSERT INTO catalog_fts(rowid, title) VALUES (new.id, new.title);
+        END;
+      `);
+      await sequelize.query(`
+        CREATE TRIGGER IF NOT EXISTS catalog_items_ad AFTER DELETE ON catalog_items BEGIN
+          INSERT INTO catalog_fts(catalog_fts, rowid, title) VALUES('delete', old.id, old.title);
+        END;
+      `);
+      await sequelize.query(`
+        CREATE TRIGGER IF NOT EXISTS catalog_items_au AFTER UPDATE ON catalog_items BEGIN
+          INSERT INTO catalog_fts(catalog_fts, rowid, title) VALUES('delete', old.id, old.title);
+          INSERT INTO catalog_fts(rowid, title) VALUES (new.id, new.title);
+        END;
+      `);
+      const [ftsCheck] = (await sequelize.query(
+        "SELECT (SELECT COUNT(*) FROM catalog_items) AS itemsCount, (SELECT COUNT(*) FROM catalog_fts) AS ftsCount;"
+      )) as any;
+      if (ftsCheck?.[0]?.itemsCount > 0 && ftsCheck?.[0]?.ftsCount === 0) {
+        console.log("Building SQLite FTS5 index for catalog_items...");
+        await sequelize.query("INSERT INTO catalog_fts(catalog_fts) VALUES('rebuild');");
+        console.log("SQLite FTS5 index build complete.");
+      }
+    } catch (ftsErr) {
+      console.warn("FTS5 setup skipped:", ftsErr);
     }
 
   } catch (error) {

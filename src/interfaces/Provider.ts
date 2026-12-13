@@ -15,11 +15,12 @@ export interface IProvider {
   clearCache(): void;
   getExpiry(): Promise<string | null>;
   isIdle(thresholdMs?: number): boolean;
+  markInteractiveTraffic?(): void;
 
   getChannelGroups(): Promise<Data<Genre[]>>;
   getChannels(): Promise<Data<Programs<Channel>>>;
   getChannelLink(cmd: string, startTime?: number, endTime?: number): Promise<Data<Program>>;
-  getEPG(channelId: string, date?: string): Promise<ArrayData<EPG_List>>;
+  getEPG(channelId: string, date?: string, priority?: "interactive" | "background"): Promise<ArrayData<EPG_List>>;
 
   getMoviesGroups(): Promise<Data<Genre[]>>;
   getMovies(params: MoviesApiParams): Promise<Data<Programs<Video>>>;

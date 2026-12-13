@@ -8,11 +8,12 @@ import { User } from "@/models/User";
 import { UserProgress } from "@/models/UserProgress";
 import { serverManager } from "@/serverManager";
 import { notificationService } from "@/services/NotificationService";
+import { searchEngineService } from "@/services/SearchEngineService";
 import { logger } from "@/utils/logger";
 
 const PAGE_DELAY_MS = 200;
 const MAX_INCREMENTAL_PAGES = 10;
-const BACKFILL_PAGES_PER_RUN = 60;
+const BACKFILL_PAGES_PER_RUN = 25;
 const MAX_FULL_PAGES_PER_TYPE = 3000;
 
 export interface CatalogBackfillState {
@@ -98,8 +99,8 @@ class CatalogSyncService {
   public async getStatus(profileId?: number) {
     const pid = profileId ?? (await this.getActiveProfileId());
     const [movies, series, episodes, backfill] = await Promise.all([
-      CatalogItem.count({ where: { profileId: pid, mediaType: "movie" } }),
-      CatalogItem.count({ where: { profileId: pid, mediaType: "series" } }),
+      searchEngineService.getCatalogCount(pid, "movie"),
+      searchEngineService.getCatalogCount(pid, "series"),
       CatalogEpisode.count({ where: { profileId: pid } }),
       this.getBackfillState(pid),
     ]);
@@ -136,15 +137,21 @@ class CatalogSyncService {
       return { newMovies: 0, newSeries: 0, totalNew: 0, newSamples: [] };
     }
 
+    const useMeili = await searchEngineService.isAvailable();
     const externalIds = items.map((i) => String(i.id)).filter(Boolean);
-    const existing = await CatalogItem.findAll({
-      where: {
-        profileId,
-        externalId: { [Op.in]: externalIds },
-      },
-      attributes: ["externalId", "mediaType"],
-    });
-    const existingSet = new Set(existing.map((e) => `${e.mediaType}:${e.externalId}`));
+    let existingSet: Set<string>;
+    if (useMeili) {
+      existingSet = await searchEngineService.getExistingCatalogKeys(profileId, externalIds);
+    } else {
+      const existing = await CatalogItem.findAll({
+        where: {
+          profileId,
+          externalId: { [Op.in]: externalIds },
+        },
+        attributes: ["externalId", "mediaType"],
+      });
+      existingSet = new Set(existing.map((e) => `${e.mediaType}:${e.externalId}`));
+    }
 
     let newMovies = 0;
     let newSeries = 0;
@@ -217,9 +224,14 @@ class CatalogSyncService {
 
     const rowsToUpsert = Array.from(rowsToUpsertMap.values());
     if (rowsToUpsert.length > 0) {
-      await CatalogItem.bulkCreate(rowsToUpsert, {
-        updateOnDuplicate: ["categoryId", "title", "addedOrder", "isAdult", "data"],
-      });
+      searchEngineService.invalidateCaches(profileId);
+      if (useMeili) {
+        await searchEngineService.upsertItems(rowsToUpsert);
+      } else {
+        await CatalogItem.bulkCreate(rowsToUpsert, {
+          updateOnDuplicate: ["categoryId", "title", "addedOrder", "isAdult", "data"],
+        });
+      }
     }
 
     return { newMovies, newSeries, totalNew: newMovies + newSeries, newSamples };
@@ -311,7 +323,7 @@ class CatalogSyncService {
     let consecutiveErrors = 0;
 
     for (let page = 1; page <= maxPages; page++) {
-      if (!force && !this.isUserIdle(20_000)) {
+      if (!force && (!this.isUserIdle(20_000) || !provider.isIdle(20_000))) {
         logger.info(
           `[CatalogSync] Pausing ${mediaType} ${mode} sync — server is handling user traffic`
         );
@@ -333,6 +345,7 @@ class CatalogSyncService {
           episodeId: 0,
           search: "",
           sort: "added",
+          priority: "background",
         });
         consecutiveErrors = 0;
       } catch (err: any) {
@@ -532,7 +545,7 @@ class CatalogSyncService {
     let consecutiveErrors = 0;
 
     for (let page = currentPage; page <= endPage; page++) {
-      if (!force && !this.isUserIdle(20_000)) {
+      if (!force && (!this.isUserIdle(20_000) || !provider.isIdle(20_000))) {
         logger.info(
           `[CatalogSync] Pausing ${mediaType} backfill at page ${page} — server is handling user traffic`
         );
@@ -554,6 +567,7 @@ class CatalogSyncService {
           episodeId: 0,
           search: "",
           sort: "added",
+          priority: "background",
         });
         consecutiveErrors = 0;
       } catch (err: any) {
@@ -814,6 +828,9 @@ class CatalogSyncService {
           }
         }
       }
+
+      // Clear SQLite catalog_items and channels once Meilisearch is populated
+      searchEngineService.clearSqliteCacheTablesIfSynced().catch(() => {});
 
       return {
         skipped: false,

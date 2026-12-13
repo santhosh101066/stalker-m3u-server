@@ -11,10 +11,10 @@ import {
   writeChannels,
 } from "@/utils/storage";
 import { ConfigProfile } from "@/models/ConfigProfile";
-import { ContentCache } from "@/models/ContentCache";
 import { CatalogItem } from "@/models/CatalogItem";
 import { CatalogEpisode } from "@/models/CatalogEpisode";
 import { catalogSyncService } from "@/services/CatalogSyncService";
+import { searchEngineService } from "@/services/SearchEngineService";
 import { stalkerApi } from "@/utils/stalker";
 import { Readable, PassThrough } from "stream";
 import { spawn } from "child_process";
@@ -234,7 +234,7 @@ export const stalkerV2: ServerRoute[] = [
     path: "/api/v2/refresh-groups",
     handler: async (request, h) => {
       try {
-        const profileId = await getActiveProfileId();
+        const profileId = (await getActiveProfileId()) ?? 0;
         const category = await serverManager.getProvider().getChannelGroups();
         await writeGenres(category.js, "channel", profileId);
         const allowAdult = await getUserAdultAccess(request);
@@ -488,50 +488,67 @@ export const stalkerV2: ServerRoute[] = [
         const isLive = query.live === "true" || query.live === "1" || query.refresh === "true";
         const itemsPerApiPage = 14;
 
-        // Serve local search from CatalogItem whenever synced; serve browsing from CatalogItem only after full backfill completes
+        // Serve local search or synced pages from Meilisearch whenever available
         if (!isLive && !movieId && !seasonId && !episodeId) {
-          const totalCatalogMovies = await CatalogItem.count({
-            where: { profileId, mediaType: "movie" },
-          });
-          const backfillState = totalCatalogMovies > 0
-            ? await catalogSyncService.getBackfillState(profileId)
-            : null;
-          const canServeLocal =
-            totalCatalogMovies > 0 && (Boolean(search) || Boolean(backfillState?.movieDone));
-
-          if (canServeLocal) {
-            const where: any = { profileId, mediaType: "movie" };
-            if (!allowAdult) where.isAdult = false;
-            if (category && category !== "*" && category !== "0") {
-              where.categoryId = String(category);
-            }
-            if (search) {
-              where.title = { [Op.like]: `%${String(search).trim()}%` };
-            }
-            const order: any =
-              query.sort === "alphabetic"
-                ? [["title", "ASC"]]
-                : query.sort === "oldest"
-                  ? [["addedOrder", "ASC"]]
-                  : [["addedOrder", "DESC"]];
-
-            const { count, rows } = await CatalogItem.findAndCountAll({
-              where,
-              order,
+          const totalCatalogMovies = await searchEngineService.getCatalogCount(profileId, "movie");
+          if (totalCatalogMovies > 0) {
+            const backfillState = await catalogSyncService.getBackfillState(profileId);
+            const localResult = await searchEngineService.searchCatalog({
+              profileId,
+              mediaType: "movie",
+              categoryId: category && category !== "*" && category !== "0" ? String(category) : undefined,
+              allowAdult,
+              search: search ? String(search) : undefined,
+              sort: query.sort,
+              page: Number(page),
               limit: itemsPerApiPage,
-              offset: (Number(page) - 1) * itemsPerApiPage,
             });
 
-            if (count > 0 || search || !category || category === "*") {
-              const data = rows.map((r) => r.data);
+            const canServeLocal =
+              Boolean(search) ||
+              localResult.items.length > 0 ||
+              (Boolean(backfillState?.movieDone) && (!category || category === "*"));
+
+            if (canServeLocal) {
               return {
                 success: true,
                 page: Number(page),
                 pageAtaTime: 1,
-                total_items: count,
+                total_items: localResult.total,
                 actual_length: itemsPerApiPage,
-                total_loaded: data.length,
-                data,
+                total_loaded: localResult.items.length,
+                data: localResult.items,
+                errors: false,
+                source: localResult.engine,
+                isPortal: initialConfig.providerType === "stalker",
+              };
+            }
+          }
+        }
+
+        // Serve cached episodes when VOD item is a series (supports all pages)
+        if (!isLive && movieId && seasonId && !episodeId) {
+          const pageNum = Math.max(1, Number(page) || 1);
+          const cachedEps = await CatalogEpisode.findAll({
+            where: {
+              profileId,
+              seriesId: String(movieId),
+              seasonId: String(seasonId),
+            },
+            order: [["seriesNumber", "ASC"]],
+          });
+          if (cachedEps.length > 0) {
+            const start = (pageNum - 1) * itemsPerApiPage;
+            const pageSlice = cachedEps.slice(start, start + itemsPerApiPage).map((e) => e.data);
+            if (pageSlice.length > 0) {
+              return {
+                success: true,
+                page: pageNum,
+                pageAtaTime: 1,
+                total_items: cachedEps.length,
+                actual_length: itemsPerApiPage,
+                total_loaded: pageSlice.length,
+                data: pageSlice,
                 errors: false,
                 source: "local",
                 isPortal: initialConfig.providerType === "stalker",
@@ -543,14 +560,11 @@ export const stalkerV2: ServerRoute[] = [
         // Generate custom parameter key hash
         const cacheKey = generateCacheKey("movies", query);
 
-        // Skip cache checks if live or search
+        // Serve volatile page cache from bounded in-memory LRU (avoids SQLite write contention/bloat)
         if (!isLive && !search) {
-          const cachedRecord = await ContentCache.findOne({
-            where: { profileId, cacheKey },
-          });
-
-          if (cachedRecord && new Date() < cachedRecord.expiresAt) {
-            return cachedRecord.response;
+          const memCached = searchEngineService.getCachedPage(`${profileId}:${cacheKey}`);
+          if (memCached) {
+            return memCached;
           }
         }
 
@@ -595,6 +609,10 @@ export const stalkerV2: ServerRoute[] = [
           catalogSyncService
             .upsertCatalogItems(profileId, "movie", firstPageData, Number(page), actualTotalItems, fallbackCat)
             .catch(() => {});
+        } else if (movieId && seasonId && !episodeId && firstPageData.length > 0) {
+          catalogSyncService
+            .upsertEpisodes(profileId, String(movieId), String(seasonId), firstPageData)
+            .catch(() => {});
         }
 
         const responsePayload = {
@@ -610,14 +628,11 @@ export const stalkerV2: ServerRoute[] = [
           isPortal: initialConfig.providerType === "stalker",
         };
 
-        // Write payload to DB Cache table if not a volatile search operation and data is not empty
+        // Write payload to bounded in-memory LRU cache if not a volatile search operation and data is not empty
         if (!search && res && res.js && firstPageData.length > 0) {
-          await ContentCache.upsert({
-            profileId,
-            cacheKey,
-            response: responsePayload,
-            expiresAt: new Date(Date.now() + CACHE_DURATION_MS),
-          });
+          const isSeasonList = Boolean(movieId) && !seasonId && !episodeId;
+          const ttlSeconds = isSeasonList ? 1800 : 300;
+          searchEngineService.setCachedPage(`${profileId}:${cacheKey}`, responsePayload, ttlSeconds);
         }
 
         return responsePayload;
@@ -663,60 +678,47 @@ export const stalkerV2: ServerRoute[] = [
         const isLive = query.live === "true" || query.live === "1" || query.refresh === "true";
         const itemsPerApiPage = 14;
 
-        // Serve local search from CatalogItem whenever synced; serve browsing from CatalogItem only after full backfill completes
+        // Serve local search or synced pages from Meilisearch whenever available
         if (!isLive && !movieId && !seasonId && !episodeId) {
-          const totalCatalogSeries = await CatalogItem.count({
-            where: { profileId, mediaType: "series" },
-          });
-          const backfillState = totalCatalogSeries > 0
-            ? await catalogSyncService.getBackfillState(profileId)
-            : null;
-          const canServeLocal =
-            totalCatalogSeries > 0 && (Boolean(search) || Boolean(backfillState?.seriesDone));
-
-          if (canServeLocal) {
-            const where: any = { profileId, mediaType: "series" };
-            if (!allowAdult) where.isAdult = false;
-            if (category && category !== "*" && category !== "0") {
-              where.categoryId = String(category);
-            }
-            if (search) {
-              where.title = { [Op.like]: `%${String(search).trim()}%` };
-            }
-            const order: any =
-              sort === "alphabetic"
-                ? [["title", "ASC"]]
-                : sort === "oldest"
-                  ? [["addedOrder", "ASC"]]
-                  : [["addedOrder", "DESC"]];
-
-            const { count, rows } = await CatalogItem.findAndCountAll({
-              where,
-              order,
+          const totalCatalogSeries = await searchEngineService.getCatalogCount(profileId, "series");
+          if (totalCatalogSeries > 0) {
+            const backfillState = await catalogSyncService.getBackfillState(profileId);
+            const localResult = await searchEngineService.searchCatalog({
+              profileId,
+              mediaType: "series",
+              categoryId: category && category !== "*" && category !== "0" ? String(category) : undefined,
+              allowAdult,
+              search: search ? String(search) : undefined,
+              sort,
+              page: Number(page),
               limit: itemsPerApiPage,
-              offset: (Number(page) - 1) * itemsPerApiPage,
             });
 
-            if (count > 0 || search || !category || category === "*") {
-              const data = rows.map((r) => r.data);
+            const canServeLocal =
+              Boolean(search) ||
+              localResult.items.length > 0 ||
+              (Boolean(backfillState?.seriesDone) && (!category || category === "*"));
+
+            if (canServeLocal) {
               return {
                 success: true,
                 page: Number(page),
                 pageAtaTime: 1,
-                total_items: count,
+                total_items: localResult.total,
                 actual_length: itemsPerApiPage,
-                total_loaded: data.length,
-                data,
+                total_loaded: localResult.items.length,
+                data: localResult.items,
                 errors: false,
-                source: "local",
+                source: localResult.engine,
                 isPortal: initialConfig.providerType === "stalker",
               };
             }
           }
         }
 
-        // Serve cached episodes when available and not forced live
-        if (!isLive && movieId && seasonId && !episodeId && Number(page) === 1) {
+        // Serve cached episodes when available and not forced live (supports all pages)
+        if (!isLive && movieId && seasonId && !episodeId) {
+          const pageNum = Math.max(1, Number(page) || 1);
           const cachedEps = await CatalogEpisode.findAll({
             where: {
               profileId,
@@ -726,31 +728,31 @@ export const stalkerV2: ServerRoute[] = [
             order: [["seriesNumber", "ASC"]],
           });
           if (cachedEps.length > 0) {
-            const data = cachedEps.map((e) => e.data);
-            return {
-              success: true,
-              page: 1,
-              pageAtaTime: 1,
-              total_items: data.length,
-              actual_length: itemsPerApiPage,
-              total_loaded: data.length,
-              data,
-              errors: false,
-              source: "local",
-              isPortal: initialConfig.providerType === "stalker",
-            };
+            const start = (pageNum - 1) * itemsPerApiPage;
+            const pageSlice = cachedEps.slice(start, start + itemsPerApiPage).map((e) => e.data);
+            if (pageSlice.length > 0) {
+              return {
+                success: true,
+                page: pageNum,
+                pageAtaTime: 1,
+                total_items: cachedEps.length,
+                actual_length: itemsPerApiPage,
+                total_loaded: pageSlice.length,
+                data: pageSlice,
+                errors: false,
+                source: "local",
+                isPortal: initialConfig.providerType === "stalker",
+              };
+            }
           }
         }
 
         const cacheKey = generateCacheKey("series", query);
 
         if (!isLive && !search) {
-          const cachedRecord = await ContentCache.findOne({
-            where: { profileId, cacheKey },
-          });
-
-          if (cachedRecord && new Date() < cachedRecord.expiresAt) {
-            return cachedRecord.response;
+          const memCached = searchEngineService.getCachedPage(`${profileId}:${cacheKey}`);
+          if (memCached) {
+            return memCached;
           }
         }
 
@@ -820,12 +822,9 @@ export const stalkerV2: ServerRoute[] = [
         };
 
         if (!search && res && res.js && firstPageData.length > 0) {
-          await ContentCache.upsert({
-            profileId,
-            cacheKey,
-            response: responsePayload,
-            expiresAt: new Date(Date.now() + CACHE_DURATION_MS),
-          });
+          const isSeasonList = Boolean(movieId) && !seasonId && !episodeId;
+          const ttlSeconds = isSeasonList ? 1800 : 300;
+          searchEngineService.setCachedPage(`${profileId}:${cacheKey}`, responsePayload, ttlSeconds);
         }
 
         return responsePayload;
@@ -856,24 +855,48 @@ export const stalkerV2: ServerRoute[] = [
           download = 0,
           token,
           cmd,
-        } = request.query;
+        } = request.query as any;
+
+        const explicitCmd = typeof cmd === "string" ? cmd.trim() : "";
+        const numericId = Number(id);
+        if (!explicitCmd && (!Number.isFinite(numericId) || numericId <= 0)) {
+          return h
+            .response({ success: false, error: "Valid id or cmd is required." })
+            .code(400);
+        }
+
         const isSeries =
           series && series !== "0" && series !== "false" && series !== "";
         let movieLink: any;
         if (isSeries) {
           movieLink = await serverManager.getProvider().getSeriesLink({
             series: series as string,
-            id: Number(id),
+            id: numericId,
             download: Number(download),
-            cmd: cmd as string,
+            cmd: explicitCmd || undefined,
           });
         } else {
           movieLink = await serverManager.getProvider().getMovieLink({
             series: series as string,
-            id: Number(id),
+            id: numericId,
             download: Number(download),
-            cmd: cmd as string,
+            cmd: explicitCmd || undefined,
           });
+        }
+
+        const resolvedCmd = movieLink?.js?.cmd || movieLink?.cmd;
+        if (
+          !resolvedCmd ||
+          typeof resolvedCmd !== "string" ||
+          !resolvedCmd.trim() ||
+          movieLink?.js?.error === "nothing_to_play"
+        ) {
+          return h
+            .response({
+              success: false,
+              error: movieLink?.js?.error || "Stream URL not found.",
+            })
+            .code(404);
         }
 
         if (movieLink && (download == 1 || download === "1")) {
@@ -893,6 +916,7 @@ export const stalkerV2: ServerRoute[] = [
 
         return h
           .response(movieLink)
+          .code(200)
           .header("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate")
           .header("Pragma", "no-cache")
           .header("Expires", "0");
@@ -1607,6 +1631,51 @@ export const stalkerV2: ServerRoute[] = [
           .header("Content-Disposition", `attachment; filename="${fileName}"`);
       } catch (err: any) {
         return h.response({ error: err?.message || "Failed to serve download" }).code(500);
+      }
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/v2/search/quick",
+    handler: async (request, h) => {
+      if (!authCheck(request)) {
+        return h.response({ error: "Unauthorized" }).code(401);
+      }
+      try {
+        const query = request.query as { q?: string; limit?: string };
+        const q = String(query.q || "").trim();
+        if (q.length < 2) {
+          return { success: true, query: q, items: [], processingTimeMs: 0, engine: "meilisearch" };
+        }
+        const profileId = await getActiveProfileId();
+        const allowAdult = await getUserAdultAccess(request);
+        const allowedChannelGroups = (await getAllowedGroupsForUser(request)) ?? initialConfig.groups;
+        const limit = query.limit ? Math.min(Math.max(1, Number(query.limit) || 12), 30) : 12;
+
+        const result = await searchEngineService.quickSearch({
+          profileId: profileId ?? 0,
+          q,
+          allowAdult,
+          allowedChannelGroups,
+          limit,
+        });
+
+        const mappedItems = result.items.map((item) =>
+          item.mediaType === "tv"
+            ? { ...item, rawData: mapChannel(item.rawData) }
+            : item
+        );
+
+        return {
+          success: true,
+          query: q,
+          items: mappedItems,
+          processingTimeMs: result.processingTimeMs,
+          engine: result.engine,
+        };
+      } catch (err: any) {
+        console.error("Error in /api/v2/search/quick:", err);
+        return h.response({ success: false, error: "Quick search failed" }).code(500);
       }
     },
   },

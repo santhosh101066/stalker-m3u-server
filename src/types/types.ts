@@ -221,6 +221,7 @@ export interface MoviesApiParams {
   search?: string;
   token?: string;
   sort?: string;
+  priority?: "interactive" | "background";
 }
 
 export interface ConfigProfileData {

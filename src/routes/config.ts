@@ -13,7 +13,6 @@ import { SystemConfig } from "../models/SystemConfig";
 import { Channel } from "@/models/Channel";
 import { Genre } from "@/models/Genre";
 import { EpgCache } from "@/models/EpgCache";
-import { ContentCache } from "@/models/ContentCache";
 import { CatalogItem } from "@/models/CatalogItem";
 import { CatalogEpisode } from "@/models/CatalogEpisode";
 import { carouselService } from "@/services/CarouselService";
@@ -55,7 +54,6 @@ export const configRoutes: ServerRoute[] = [
           await Channel.destroy({ where: { profileId } });
           await Genre.destroy({ where: { profileId } });
           await EpgCache.destroy({ where: { profileId } });
-          await ContentCache.destroy({ where: { profileId } }); // Flush ContentCache as configuration profile changes
           console.log(`Cleared cached database and content records for profile: ${activeProfile.name}`);
         } else {
           return h.response({ error: "No active profile found to update." }).code(404);
@@ -108,15 +106,15 @@ export const configRoutes: ServerRoute[] = [
         serverManager.getProvider().clearCache();
         const activeProfile = await ConfigProfile.findOne({ where: { isActive: true } });
         const profileId = activeProfile?.id ?? 0;
-        const [channels, genres, epg, contentCache, catalogItems, catalogEpisodes] =
+        const [channels, genres, epg, catalogItems, catalogEpisodes] =
           await Promise.all([
             Channel.destroy({ where: { profileId } }),
             Genre.destroy({ where: { profileId } }),
             EpgCache.destroy({ where: { profileId } }),
-            ContentCache.destroy({ where: { profileId } }),
             CatalogItem.destroy({ where: { profileId } }),
             CatalogEpisode.destroy({ where: { profileId } }),
           ]);
+        const contentCache = 0;
         await SystemConfig.destroy({ where: { key: `catalog_backfill_${profileId}` } });
         console.log(
           `Cleared cache for profile ${activeProfile?.name || profileId}: channels=${channels}, genres=${genres}, epg=${epg}, content=${contentCache}, catalog=${catalogItems}, episodes=${catalogEpisodes}`

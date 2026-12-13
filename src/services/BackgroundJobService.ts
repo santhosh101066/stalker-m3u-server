@@ -3,6 +3,7 @@ import { serverManager } from "@/serverManager";
 import { catalogSyncService } from "@/services/CatalogSyncService";
 import { carouselService } from "@/services/CarouselService";
 import { downloadQueueService } from "@/services/DownloadQueueService";
+import { searchEngineService } from "@/services/SearchEngineService";
 import { logger } from "@/utils/logger";
 
 const EPG_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -24,6 +25,17 @@ class BackgroundJobService {
     logger.info(
       `[BackgroundJobService] Starting background job service (check every ${CHECK_INTERVAL_MS / 60000}m, catalog sync every ${CATALOG_SYNC_INTERVAL_MS / 60000}m, EPG every ${EPG_UPDATE_INTERVAL_MS / 3600000}h)...`
     );
+
+    // Kick off a gentle initial Meilisearch index sync 15s after startup if idle
+    setTimeout(() => {
+      if (catalogSyncService.isUserIdle(15_000) && serverManager.getProvider().isIdle(15_000)) {
+        searchEngineService
+          .syncFromSqliteInBackground(
+            () => catalogSyncService.isUserIdle(15_000) && serverManager.getProvider().isIdle(15_000)
+          )
+          .catch(() => {});
+      }
+    }, 15_000);
 
     // Kick off a gentle initial check 30s after startup if catalog is empty
     setTimeout(() => {
@@ -48,6 +60,10 @@ class BackgroundJobService {
   }
 
   private async checkInitialCatalogSync() {
+    if (!catalogSyncService.isUserIdle(30_000) || !serverManager.getProvider().isIdle(30_000)) {
+      logger.info("[BackgroundJobService] Startup catalog check deferred — user traffic active.");
+      return;
+    }
     logger.info("[BackgroundJobService] Running startup catalog check...");
     try {
       const status = await catalogSyncService.getStatus();
@@ -79,6 +95,11 @@ class BackgroundJobService {
     try {
       await this.checkAndUpdateEpg();
       await this.checkAndSyncCatalog();
+      if (catalogSyncService.isUserIdle(15_000) && serverManager.getProvider().isIdle(15_000)) {
+        await searchEngineService.syncFromSqliteInBackground(
+          () => catalogSyncService.isUserIdle(15_000) && serverManager.getProvider().isIdle(15_000)
+        );
+      }
       await this.checkAndRefreshCarousel();
       await downloadQueueService.cleanupExpiredAndDiskSpace();
       logger.info("[BackgroundJobService] Scheduled job tick completed.");

@@ -19,6 +19,7 @@ import pLimit from "p-limit";
 import { logger } from "@/utils/logger";
 
 const requestLimit = pLimit(5);
+const backgroundLimit = pLimit(1);
 
 async function httpRequest<T = any>(
   url: string,
@@ -35,7 +36,7 @@ async function httpRequest<T = any>(
       params,
       method: options.method || "GET",
       headers: options.headers,
-      timeout: 120000,
+      timeout: options.timeout ?? 120000,
     })
     .then((res) => {
       if (res.status !== 200) {
@@ -570,8 +571,12 @@ export class StalkerAPI implements IProvider {
     endpoint: string,
     params: Record<string, any> = {},
     isFetch = true,
+    options?: { priority?: "interactive" | "background"; timeoutMs?: number },
   ): Promise<T> {
-    this.lastRequestTime = Date.now();
+    const priority = options?.priority || "interactive";
+    if (priority === "interactive") {
+      this.lastRequestTime = Date.now();
+    }
 
     const cacheable = this.isCacheable(params);
     const cacheKey = this.getCacheKey(endpoint, params);
@@ -587,9 +592,29 @@ export class StalkerAPI implements IProvider {
       }
     }
 
+    const limiter = priority === "background" ? backgroundLimit : requestLimit;
+    const timeoutMs = options?.timeoutMs ?? (priority === "background" ? 15000 : 120000);
+    const listActions = new Set([
+      "get_ordered_list",
+      "get_categories",
+      "get_all_channels",
+      "get_genres",
+    ]);
+    const isListAction = listActions.has(String(params?.action || ""));
+    const maxEmptyAttempts = params?.search ? 2 : 3;
+
+    const isEmptyListResponse = (resp: any): boolean => {
+      if (!resp) return true;
+      if (typeof resp !== "object") return false;
+      if (resp.js == null) return true;
+      if (Array.isArray(resp.js)) return resp.js.length === 0;
+      if (Array.isArray(resp.js?.data)) return resp.js.data.length === 0;
+      return false;
+    };
+
     const execute = async (): Promise<T> => {
       let attempts = 0;
-      const maxAttempts = 2;
+      const maxAttempts = 3;
 
       while (attempts < maxAttempts) {
         attempts++;
@@ -609,7 +634,7 @@ export class StalkerAPI implements IProvider {
         const url = `${this.getBaseUrl()}${endpoint}`;
 
         try {
-          const response = await requestLimit(async () => {
+          const response = await limiter(async () => {
             return httpRequest(
               url,
               { ...params, uid: this.uid, JsHttpRequest: "1-xml" },
@@ -620,7 +645,7 @@ export class StalkerAPI implements IProvider {
                 return {
                   method: config.method,
                   headers: config.headers as Record<string, string>,
-                  timeout: config.timeout,
+                  timeout: timeoutMs,
                 };
               })(),
             );
@@ -646,6 +671,14 @@ export class StalkerAPI implements IProvider {
             throw new Error(`Authorization Failed: Portal response "${typeof response === "string" ? response : JSON.stringify(response)}"`);
           }
 
+          if (isListAction && isEmptyListResponse(response) && attempts < maxEmptyAttempts) {
+            logger.warn(
+              `[StalkerAPI] Empty list response for action=${params.action} (attempt ${attempts}/${maxEmptyAttempts}); retrying...`,
+            );
+            await new Promise((r) => setTimeout(r, 300 * attempts));
+            continue;
+          }
+
           if (cacheable) {
             // Do not cache if response is empty, has an empty data array, or has error
             const hasData =
@@ -664,8 +697,9 @@ export class StalkerAPI implements IProvider {
           }
           return response;
         } catch (error: any) {
+          const status = error?.response?.status;
           const isAuthError =
-            (axios.isAxiosError(error) && (error.response?.status === 401 || error.response?.status === 403)) ||
+            (axios.isAxiosError(error) && (status === 401 || status === 403)) ||
             (error instanceof Error && (error.message.includes("401") || error.message.includes("403")));
 
           if (isAuthError) {
@@ -680,6 +714,24 @@ export class StalkerAPI implements IProvider {
               continue;
             }
           }
+
+          const isTransientError =
+            status === 502 ||
+            status === 503 ||
+            status === 504 ||
+            error?.code === "ECONNRESET" ||
+            error?.code === "ETIMEDOUT" ||
+            error?.code === "ECONNABORTED" ||
+            error?.code === "EPIPE";
+
+          if (isTransientError && attempts < maxAttempts) {
+            logger.warn(
+              `[StalkerAPI] Transient error (${status || error?.code || error?.message}) for ${endpoint}; retrying (${attempts}/${maxAttempts})...`,
+            );
+            await new Promise((r) => setTimeout(r, 300 * attempts));
+            continue;
+          }
+
           throw error;
         }
       }
@@ -745,6 +797,7 @@ export class StalkerAPI implements IProvider {
     disableProfile = false,
     search = "",
     sort,
+    priority,
   }: MoviesApiParams) {
     const params: any = {
       type: "vod",
@@ -765,6 +818,7 @@ export class StalkerAPI implements IProvider {
       this.getPhpUrl(),
       params,
       true,
+      { priority },
     );
   }
   async getSeries({
@@ -775,6 +829,7 @@ export class StalkerAPI implements IProvider {
     episodeId = 0,
     search = "",
     sort,
+    priority,
     ...others
   }: MoviesApiParams) {
     const params: any = {
@@ -802,6 +857,7 @@ export class StalkerAPI implements IProvider {
             this.getPhpUrl(),
             { ...params, type: "series" },
             true,
+            { priority },
           );
           const hasData = Array.isArray(res?.js?.data) && res.js.data.length > 0;
           if (hasData) return res;
@@ -822,6 +878,7 @@ export class StalkerAPI implements IProvider {
       this.getPhpUrl(),
       params,
       true,
+      { priority },
     );
     if (!Array.isArray(vodRes?.js?.data) || vodRes.js.data.length === 0) {
       await new Promise((r) => setTimeout(r, 400));
@@ -829,6 +886,7 @@ export class StalkerAPI implements IProvider {
         this.getPhpUrl(),
         params,
         true,
+        { priority },
       );
     }
     return vodRes;
@@ -845,13 +903,15 @@ export class StalkerAPI implements IProvider {
     download: number;
     cmd?: string;
   }) {
-    const hardcodedCmd = `/media/file_${id}.mpg`;
-    const isDirectMediaCmd = Boolean(cmd && /^\/media\/\d+\./.test(cmd));
-    const primaryCmd =
-      initialConfig.nativeCmd || isDirectMediaCmd
-        ? cmd || hardcodedCmd
-        : hardcodedCmd || cmd;
-    const secondaryCmd = primaryCmd === cmd ? hardcodedCmd : cmd;
+    const explicitCmd = typeof cmd === "string" ? cmd.trim() : "";
+    const hasValidId = Number.isFinite(Number(id)) && Number(id) > 0;
+    if (!explicitCmd && !hasValidId) {
+      throw new Error("Valid item id or cmd is required to resolve movie link.");
+    }
+
+    // Never override an explicit cmd with /media/file_${id}.mpg and never fall back
+    // to /media/file_${id}.mpg when an explicit cmd fails — doing so plays the wrong video.
+    const primaryCmd = explicitCmd || `/media/file_${id}.mpg`;
 
     const params = {
       type: "vod",
@@ -864,24 +924,12 @@ export class StalkerAPI implements IProvider {
       cmd: primaryCmd,
     };
 
-    try {
-      const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
-      const streamCmd = result?.js?.cmd || result?.cmd;
-      if (streamCmd || !secondaryCmd || primaryCmd === secondaryCmd) {
-        return result;
-      }
-      logger.warn(`[StalkerAPI] Primary cmd (${primaryCmd}) did not return stream URL, trying secondary cmd (${secondaryCmd})`);
-    } catch (err) {
-      if (!secondaryCmd || primaryCmd === secondaryCmd) throw err;
-      logger.warn(`[StalkerAPI] Primary cmd (${primaryCmd}) failed (${err}), trying secondary cmd (${secondaryCmd})`);
+    const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
+    const streamCmd = result?.js?.cmd || result?.cmd;
+    if (!streamCmd || typeof streamCmd !== "string" || !streamCmd.trim() || result?.js?.error === "nothing_to_play") {
+      throw new Error(result?.js?.error || `Stream URL not found for cmd (${primaryCmd})`);
     }
-
-    if (secondaryCmd) {
-      return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
-        ...params,
-        cmd: secondaryCmd,
-      });
-    }
+    return result;
   }
 
   async getSeriesLink({
@@ -895,14 +943,14 @@ export class StalkerAPI implements IProvider {
     download: number;
     cmd?: string;
   }) {
-    const hardcodedCmd = `/media/file_${id}.mpg`;
-    const defaultNonNativeCmd = initialConfig.contextPath === "" ? String(id) : hardcodedCmd;
-    const isDirectMediaCmd = Boolean(cmd && /^\/media\/\d+\./.test(cmd));
-    const primaryCmd =
-      initialConfig.nativeCmd || isDirectMediaCmd
-        ? cmd || defaultNonNativeCmd
-        : defaultNonNativeCmd;
-    const secondaryCmd = primaryCmd === cmd ? defaultNonNativeCmd : (cmd || hardcodedCmd);
+    const explicitCmd = typeof cmd === "string" ? cmd.trim() : "";
+    const hasValidId = Number.isFinite(Number(id)) && Number(id) > 0;
+    if (!explicitCmd && !hasValidId) {
+      throw new Error("Valid item id or cmd is required to resolve series link.");
+    }
+
+    const defaultCmd = initialConfig.contextPath === "" ? String(id) : `/media/file_${id}.mpg`;
+    const primaryCmd = explicitCmd || defaultCmd;
 
     const params = {
       type: "vod",
@@ -915,28 +963,12 @@ export class StalkerAPI implements IProvider {
       cmd: primaryCmd,
     };
 
-    try {
-      const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
-      const streamCmd = result?.js?.cmd || result?.cmd;
-      if (streamCmd && result?.js?.error !== "nothing_to_play") {
-        return result;
-      }
-      if (secondaryCmd && primaryCmd !== secondaryCmd) {
-        logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) returned error or empty, trying secondary cmd (${secondaryCmd})`);
-        return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
-          ...params,
-          cmd: secondaryCmd,
-        });
-      }
-      return result;
-    } catch (err) {
-      if (!secondaryCmd || primaryCmd === secondaryCmd) throw err;
-      logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) failed (${err}), trying secondary cmd (${secondaryCmd})`);
-      return this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
-        ...params,
-        cmd: secondaryCmd,
-      });
+    const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
+    const streamCmd = result?.js?.cmd || result?.cmd;
+    if (!streamCmd || typeof streamCmd !== "string" || !streamCmd.trim() || result?.js?.error === "nothing_to_play") {
+      throw new Error(result?.js?.error || `Stream URL not found for series cmd (${primaryCmd})`);
     }
+    return result;
   }
 
   async getSeriesGroups() {
@@ -975,14 +1007,14 @@ export class StalkerAPI implements IProvider {
     return vodRes;
   }
 
-  async getEPG(channelId: string, date?: string) {
+  async getEPG(channelId: string, date?: string, priority: "interactive" | "background" = "interactive") {
     if (date) {
       return this.makeRequest<any>(this.getPhpUrl(), {
         type: "itv",
         action: "get_epg",
         ch_id: channelId,
         date: date,
-      });
+      }, true, { priority });
     }
 
     try {
@@ -990,7 +1022,7 @@ export class StalkerAPI implements IProvider {
         type: "epg",
         action: "get_all_program_for_ch",
         ch_id: channelId,
-      });
+      }, true, { priority });
 
       const list = res?.js?.data || res?.js || res?.data || [];
       if (Array.isArray(list) && list.length > 0) {
@@ -1006,7 +1038,7 @@ export class StalkerAPI implements IProvider {
         type: "itv",
         action: "get_short_epg",
         ch_id: channelId,
-      });
+      }, true, { priority });
       const shortList = shortRes?.js?.data || shortRes?.js || shortRes?.data || [];
       if (Array.isArray(shortList)) {
         return { js: shortList };
@@ -1036,6 +1068,10 @@ export class StalkerAPI implements IProvider {
     } catch (err) {
       logger.error(`Failed to remove token from DB: ${err}`);
     }
+  }
+
+  markInteractiveTraffic() {
+    this.lastRequestTime = Date.now();
   }
 
   getActiveRequestCount() {
