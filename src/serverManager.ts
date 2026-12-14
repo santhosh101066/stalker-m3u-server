@@ -4,6 +4,7 @@ import { stalkerApi } from "@/utils/stalker";
 import { XtreamClient } from "@/utils/xtream-client";
 import { initialConfig, loadActiveProfileFromDB } from "@/config/server";
 import { logger } from "@/utils/logger";
+import { searchEngineService } from "@/services/SearchEngineService";
 
 class ServerManager {
   private static instance: ServerManager;
@@ -49,7 +50,8 @@ class ServerManager {
     try {
       await loadActiveProfileFromDB();
       this.initProvider();
-      logger.info("Configuration reloaded without restarting server");
+      searchEngineService.invalidateCaches();
+      logger.info("Configuration reloaded dynamically without restarting server");
     } catch (error) {
       logger.error(`Failed to reload config: ${error}`);
       throw error;
@@ -57,22 +59,8 @@ class ServerManager {
   }
 
   async restartServer() {
-    if (!this.server) {
-      throw new Error("Server instance not set");
-    }
-
-    try {
-      await this.server.stop();
-
-      await loadActiveProfileFromDB();
-
-      this.initProvider();
-      await this.server.start();
-      logger.info("Server successfully restarted");
-    } catch (error) {
-      logger.error(`Failed to restart server: ${error}`);
-      throw error;
-    }
+    logger.info("restartServer() delegated to dynamic reloadConfig() (zero-downtime)");
+    return this.reloadConfig();
   }
 }
 

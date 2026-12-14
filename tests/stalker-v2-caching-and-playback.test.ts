@@ -5,7 +5,6 @@ import { searchEngineService } from "@/services/SearchEngineService";
 import { catalogSyncService } from "@/services/CatalogSyncService";
 import { serverManager } from "@/serverManager";
 import { ConfigProfile } from "@/models/ConfigProfile";
-import { CatalogEpisode } from "@/models/CatalogEpisode";
 import { User } from "@/models/User";
 
 function findRouteHandler(path: string) {
@@ -181,49 +180,57 @@ test("/api/v2/movies falls back to pageCache -> Live -> write-through when Meili
   }
 });
 
-test("/api/v2/series caches multi-page episodes in CatalogEpisode and serves page 2 from cache", async () => {
+test("/api/v2/series fetches episodes from live portal and serves subsequent hits from pageCache with source live", async () => {
   const handler = findRouteHandler("/api/v2/series");
   const origFindOneProfile = ConfigProfile.findOne;
   const origFindByPkUser = User.findByPk;
-  const origFindAllEps = CatalogEpisode.findAll;
   const origGetCachedPage = searchEngineService.getCachedPage.bind(searchEngineService);
   const origSetCachedPage = searchEngineService.setCachedPage.bind(searchEngineService);
   const origGetProvider = serverManager.getProvider.bind(serverManager);
 
-  const mockEpisodes = Array.from({ length: 20 }, (_, i) => ({
-    seriesNumber: i + 1,
-    data: { id: `ep-${i + 1}`, name: `Episode ${i + 1}`, series_number: i + 1, is_episode: 1 },
+  const mockEpisodes = Array.from({ length: 6 }, (_, i) => ({
+    id: `ep-${i + 15}`,
+    name: `Episode ${i + 15}`,
+    series_number: i + 15,
+    is_episode: 1,
   }));
-  let liveCalled = false;
+  const pageMem = new Map<string, any>();
+  let liveCalls = 0;
 
   (ConfigProfile as any).findOne = async () => ({ id: 17, isActive: true });
   (User as any).findByPk = async () => ({ id: 1, allowAdult: true });
-  (CatalogEpisode as any).findAll = async () => mockEpisodes;
-  searchEngineService.getCachedPage = () => undefined;
-  searchEngineService.setCachedPage = () => {};
+  searchEngineService.getCachedPage = (k: string) => pageMem.get(k);
+  searchEngineService.setCachedPage = (k: string, v: any) => pageMem.set(k, v);
   serverManager.getProvider = () =>
     ({
       getSeries: async () => {
-        liveCalled = true;
-        return { js: { data: [], total_items: 0 } };
+        liveCalls++;
+        return { js: { data: mockEpisodes, total_items: 20 } };
       },
     }) as any;
 
   try {
-    const page2 = await handler(
+    const first = await handler(
       createMockRequest({ movieId: "500", seasonId: "1", page: 2 }),
       createMockH(),
     );
-    assert.equal(liveCalled, false, "Page 2 of cached episodes should serve locally");
-    assert.equal(page2.source, "local");
-    assert.equal(page2.page, 2);
-    assert.equal(page2.total_items, 20);
-    assert.equal(page2.data.length, 6);
-    assert.equal(page2.data[0].id, "ep-15");
+    assert.equal(liveCalls, 1);
+    assert.equal(first.source, "live");
+    assert.equal(first.page, 2);
+    assert.equal(first.total_items, 20);
+    assert.equal(first.data.length, 6);
+    assert.equal(first.data[0].id, "ep-15");
+
+    const second = await handler(
+      createMockRequest({ movieId: "500", seasonId: "1", page: 2 }),
+      createMockH(),
+    );
+    assert.equal(liveCalls, 1, "Second request should hit pageCache without calling live portal");
+    assert.equal(second.source, "live");
+    assert.equal(second.data[0].id, "ep-15");
   } finally {
     (ConfigProfile as any).findOne = origFindOneProfile;
     (User as any).findByPk = origFindByPkUser;
-    (CatalogEpisode as any).findAll = origFindAllEps;
     searchEngineService.getCachedPage = origGetCachedPage;
     searchEngineService.setCachedPage = origSetCachedPage;
     serverManager.getProvider = origGetProvider;
@@ -259,6 +266,82 @@ test("/api/v2/movie-link validates inputs and rejects empty/nothing_to_play resp
     );
     assert.equal(validSeries._status, 200);
     assert.equal(validSeries._body.js.cmd, "ffmpeg http://ok/ep1.ts");
+  } finally {
+    (User as any).findByPk = origFindByPkUser;
+    serverManager.getProvider = origGetProvider;
+  }
+});
+
+test("/api/v2/movies omits mediaType filter when querying a specific VOD categoryId so web-series categories serve from Meilisearch", async () => {
+  const handler = findRouteHandler("/api/v2/movies");
+  const origFindOneProfile = ConfigProfile.findOne;
+  const origFindByPkUser = User.findByPk;
+  const origGetCatalogCount = searchEngineService.getCatalogCount.bind(searchEngineService);
+  const origGetBackfillState = catalogSyncService.getBackfillState.bind(catalogSyncService);
+  const origSearchCatalog = searchEngineService.searchCatalog.bind(searchEngineService);
+
+  let capturedMediaType: any = "NOT_CALLED";
+  let capturedCategoryId: any = null;
+
+  (ConfigProfile as any).findOne = async () => ({ id: 17, isActive: true });
+  (User as any).findByPk = async () => ({ id: 1, allowAdult: true });
+  searchEngineService.getCatalogCount = async () => 500;
+  catalogSyncService.getBackfillState = async () => ({
+    moviePage: 10,
+    seriesPage: 1,
+    movieDone: false,
+    seriesDone: false,
+  });
+  searchEngineService.searchCatalog = async (params: any) => {
+    capturedMediaType = params.mediaType;
+    capturedCategoryId = params.categoryId;
+    return {
+      items: [{ id: "333758", name: "Tamil Web Series Item", is_series: 1 }],
+      total: 308,
+      engine: "meilisearch",
+    };
+  };
+
+  try {
+    const res = await handler(
+      createMockRequest({ category: "38", page: 5, sort: "latest" }),
+      createMockH(),
+    );
+    assert.equal(capturedMediaType, undefined);
+    assert.equal(capturedCategoryId, "38");
+    assert.equal(res.source, "meilisearch");
+    assert.equal(res.total_items, 308);
+    assert.equal(res.data.length, 1);
+  } finally {
+    (ConfigProfile as any).findOne = origFindOneProfile;
+    (User as any).findByPk = origFindByPkUser;
+    searchEngineService.getCatalogCount = origGetCatalogCount;
+    catalogSyncService.getBackfillState = origGetBackfillState;
+    searchEngineService.searchCatalog = origSearchCatalog;
+  }
+});
+
+test("/api/v2/movie-link returns 404 when getMovieLink throws nothing_to_play", async () => {
+  const handler = findRouteHandler("/api/v2/movie-link");
+  const origFindByPkUser = User.findByPk;
+  const origGetProvider = serverManager.getProvider.bind(serverManager);
+
+  (User as any).findByPk = async () => ({ id: 1, allowAdult: true });
+  serverManager.getProvider = () =>
+    ({
+      getMovieLink: async () => {
+        throw new Error("nothing_to_play");
+      },
+    }) as any;
+
+  try {
+    const res = await handler(
+      createMockRequest({ id: "2899058", cmd: "http://example.com/index.m3u8" }),
+      createMockH(),
+    );
+    assert.equal(res._status, 404);
+    assert.equal(res._body.success, false);
+    assert.equal(res._body.error, "nothing_to_play");
   } finally {
     (User as any).findByPk = origFindByPkUser;
     serverManager.getProvider = origGetProvider;

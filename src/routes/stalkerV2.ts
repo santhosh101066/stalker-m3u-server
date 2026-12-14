@@ -12,7 +12,6 @@ import {
 } from "@/utils/storage";
 import { ConfigProfile } from "@/models/ConfigProfile";
 import { CatalogItem } from "@/models/CatalogItem";
-import { CatalogEpisode } from "@/models/CatalogEpisode";
 import { catalogSyncService } from "@/services/CatalogSyncService";
 import { searchEngineService } from "@/services/SearchEngineService";
 import { stalkerApi } from "@/utils/stalker";
@@ -490,13 +489,19 @@ export const stalkerV2: ServerRoute[] = [
 
         // Serve local search or synced pages from Meilisearch whenever available
         if (!isLive && !movieId && !seasonId && !episodeId) {
+          const specificCategoryId =
+            category && category !== "*" && category !== "0" ? String(category) : undefined;
           const totalCatalogMovies = await searchEngineService.getCatalogCount(profileId, "movie");
-          if (totalCatalogMovies > 0) {
+          const hasAnyCatalog =
+            totalCatalogMovies > 0 ||
+            (Boolean(specificCategoryId) &&
+              (await searchEngineService.getCatalogCount(profileId, "series")) > 0);
+          if (hasAnyCatalog) {
             const backfillState = await catalogSyncService.getBackfillState(profileId);
             const localResult = await searchEngineService.searchCatalog({
               profileId,
-              mediaType: "movie",
-              categoryId: category && category !== "*" && category !== "0" ? String(category) : undefined,
+              mediaType: specificCategoryId ? undefined : "movie",
+              categoryId: specificCategoryId,
               allowAdult,
               search: search ? String(search) : undefined,
               sort: query.sort,
@@ -520,37 +525,6 @@ export const stalkerV2: ServerRoute[] = [
                 data: localResult.items,
                 errors: false,
                 source: localResult.engine,
-                isPortal: initialConfig.providerType === "stalker",
-              };
-            }
-          }
-        }
-
-        // Serve cached episodes when VOD item is a series (supports all pages)
-        if (!isLive && movieId && seasonId && !episodeId) {
-          const pageNum = Math.max(1, Number(page) || 1);
-          const cachedEps = await CatalogEpisode.findAll({
-            where: {
-              profileId,
-              seriesId: String(movieId),
-              seasonId: String(seasonId),
-            },
-            order: [["seriesNumber", "ASC"]],
-          });
-          if (cachedEps.length > 0) {
-            const start = (pageNum - 1) * itemsPerApiPage;
-            const pageSlice = cachedEps.slice(start, start + itemsPerApiPage).map((e) => e.data);
-            if (pageSlice.length > 0) {
-              return {
-                success: true,
-                page: pageNum,
-                pageAtaTime: 1,
-                total_items: cachedEps.length,
-                actual_length: itemsPerApiPage,
-                total_loaded: pageSlice.length,
-                data: pageSlice,
-                errors: false,
-                source: "local",
                 isPortal: initialConfig.providerType === "stalker",
               };
             }
@@ -609,10 +583,7 @@ export const stalkerV2: ServerRoute[] = [
           catalogSyncService
             .upsertCatalogItems(profileId, "movie", firstPageData, Number(page), actualTotalItems, fallbackCat)
             .catch(() => {});
-        } else if (movieId && seasonId && !episodeId && firstPageData.length > 0) {
-          catalogSyncService
-            .upsertEpisodes(profileId, String(movieId), String(seasonId), firstPageData)
-            .catch(() => {});
+
         }
 
         const responsePayload = {
@@ -716,37 +687,6 @@ export const stalkerV2: ServerRoute[] = [
           }
         }
 
-        // Serve cached episodes when available and not forced live (supports all pages)
-        if (!isLive && movieId && seasonId && !episodeId) {
-          const pageNum = Math.max(1, Number(page) || 1);
-          const cachedEps = await CatalogEpisode.findAll({
-            where: {
-              profileId,
-              seriesId: String(movieId),
-              seasonId: String(seasonId),
-            },
-            order: [["seriesNumber", "ASC"]],
-          });
-          if (cachedEps.length > 0) {
-            const start = (pageNum - 1) * itemsPerApiPage;
-            const pageSlice = cachedEps.slice(start, start + itemsPerApiPage).map((e) => e.data);
-            if (pageSlice.length > 0) {
-              return {
-                success: true,
-                page: pageNum,
-                pageAtaTime: 1,
-                total_items: cachedEps.length,
-                actual_length: itemsPerApiPage,
-                total_loaded: pageSlice.length,
-                data: pageSlice,
-                errors: false,
-                source: "local",
-                isPortal: initialConfig.providerType === "stalker",
-              };
-            }
-          }
-        }
-
         const cacheKey = generateCacheKey("series", query);
 
         if (!isLive && !search) {
@@ -802,10 +742,7 @@ export const stalkerV2: ServerRoute[] = [
           catalogSyncService
             .upsertCatalogItems(profileId, "series", firstPageData, Number(page), actualTotalItems, fallbackCat)
             .catch(() => {});
-        } else if (movieId && seasonId && !episodeId && firstPageData.length > 0) {
-          catalogSyncService
-            .upsertEpisodes(profileId, String(movieId), String(seasonId), firstPageData)
-            .catch(() => {});
+
         }
 
         const responsePayload = {
@@ -921,12 +858,24 @@ export const stalkerV2: ServerRoute[] = [
           .header("Pragma", "no-cache")
           .header("Expires", "0");
       } catch (err: any) {
-        console.error("[/api/v2/movie-link] Failed to retrieve movie link:", err?.stack || err?.message || err);
+        const msg = String(err?.message || err || "");
+        if (
+          msg === "nothing_to_play" ||
+          msg.startsWith("Stream URL not found")
+        ) {
+          return h
+            .response({
+              success: false,
+              error: msg,
+            })
+            .code(404);
+        }
+        console.error("[/api/v2/movie-link] Failed to retrieve movie link:", err?.stack || msg);
         return h
           .response({
             success: false,
             error: "Failed to retrieve movie link.",
-            reason: err?.message || String(err),
+            reason: msg,
             stack: err?.stack,
           })
           .code(500);

@@ -46,7 +46,7 @@ function parseAddedOrder(item: any, page: number, idx: number): number {
 
 class CatalogSyncService {
   private isSyncing = false;
-  private lastSyncedAt: Date | null = null;
+  private lastSyncedAtByProfile = new Map<number, Date>();
   private lastError: string | null = null;
   private lastUserTrafficMs = 0;
   private progress = {
@@ -98,15 +98,25 @@ class CatalogSyncService {
 
   public async getStatus(profileId?: number) {
     const pid = profileId ?? (await this.getActiveProfileId());
-    const [movies, series, episodes, backfill] = await Promise.all([
+    const cachedSync = this.lastSyncedAtByProfile.get(pid) ?? null;
+    const [movies, series, episodes, backfill, lastSyncRow] = await Promise.all([
       searchEngineService.getCatalogCount(pid, "movie"),
       searchEngineService.getCatalogCount(pid, "series"),
       CatalogEpisode.count({ where: { profileId: pid } }),
       this.getBackfillState(pid),
+      cachedSync ? Promise.resolve(null) : SystemConfig.findByPk(`catalog_last_sync_${pid}`),
     ]);
+    let lastSyncedAt = cachedSync;
+    if (!lastSyncedAt && lastSyncRow?.value) {
+      const parsed = new Date(String(lastSyncRow.value));
+      if (!Number.isNaN(parsed.getTime())) {
+        lastSyncedAt = parsed;
+        this.lastSyncedAtByProfile.set(pid, parsed);
+      }
+    }
     return {
       isSyncing: this.isSyncing,
-      lastSyncedAt: this.lastSyncedAt,
+      lastSyncedAt,
       lastError: this.lastError,
       counts: { movies, series, episodes },
       backfill,
@@ -724,7 +734,12 @@ class CatalogSyncService {
 
       const episodeSeriesCount = await this.syncWatchedEpisodes(profileId);
 
-      this.lastSyncedAt = new Date();
+      const syncedAt = new Date();
+      this.lastSyncedAtByProfile.set(profileId, syncedAt);
+      await SystemConfig.upsert({
+        key: `catalog_last_sync_${profileId}`,
+        value: syncedAt.toISOString(),
+      }).catch(() => {});
       logger.info(
         `[CatalogSync] Finished ${mode} sync: movies(+${movieRes.newItems} inc / +${backfillMovies.newItems} backfill), series(+${seriesRes.newItems} inc / +${backfillSeries.newItems} backfill), episodes(${episodeSeriesCount} watched series), backfillDone=(m:${backfillState.movieDone}, s:${backfillState.seriesDone})`
       );
