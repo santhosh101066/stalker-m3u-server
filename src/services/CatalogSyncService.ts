@@ -14,7 +14,7 @@ import { logger } from "@/utils/logger";
 const PAGE_DELAY_MS = 200;
 const MAX_INCREMENTAL_PAGES = 10;
 const BACKFILL_PAGES_PER_RUN = 25;
-const MAX_FULL_PAGES_PER_TYPE = 3000;
+const MAX_FULL_PAGES_PER_TYPE = 100_000;
 
 export interface CatalogBackfillState {
   moviePage: number;

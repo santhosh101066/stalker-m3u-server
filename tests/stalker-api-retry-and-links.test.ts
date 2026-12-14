@@ -266,3 +266,58 @@ test("getMovieLink and getSeriesLink reject invalid id when cmd is omitted", asy
     /id|cmd/i,
   );
 });
+
+test("getMovieLink tries /media/file_${id}.mpg first when cmd is an HTTP URL and falls back to HTTP cmd if needed", async () => {
+  resetStalkerState();
+  initialConfig.nativeCmd = true;
+  const originalRequest = httpClient.request.bind(httpClient);
+  const sentCmds: string[] = [];
+
+  (httpClient as any).request = async (cfg: any) => {
+    const sent = cfg?.params?.cmd;
+    sentCmds.push(sent);
+    if (sent === "/media/file_2899058.mpg") {
+      return {
+        status: 200,
+        data: { js: { cmd: "http://212.102.58.186:55899/stream/index.m3u8?token=abc" } },
+      };
+    }
+    return { status: 200, data: { js: { cmd: "", error: "nothing_to_play" } } };
+  };
+
+  try {
+    const res: any = await stalkerApi.getMovieLink({
+      series: "",
+      id: 2899058,
+      download: 0,
+      cmd: "http://212.102.58.186:55899/stream/index.m3u8",
+    });
+    assert.deepEqual(sentCmds, ["/media/file_2899058.mpg"]);
+    assert.equal(res.js.cmd, "http://212.102.58.186:55899/stream/index.m3u8?token=abc");
+
+    // Fallback case when portal rejects /media/file_${id}.mpg and expects the HTTP URL cmd
+    sentCmds.length = 0;
+    (httpClient as any).request = async (cfg: any) => {
+      const sent = cfg?.params?.cmd;
+      sentCmds.push(sent);
+      if (sent === "/media/file_2899059.mpg") {
+        return { status: 200, data: { js: { cmd: "", error: "nothing_to_play" } } };
+      }
+      return {
+        status: 200,
+        data: { js: { cmd: "http://example.com/live/movie.m3u8?token=xyz" } },
+      };
+    };
+
+    const fallbackRes: any = await stalkerApi.getMovieLink({
+      series: "",
+      id: 2899059,
+      download: 0,
+      cmd: "http://example.com/live/movie.m3u8",
+    });
+    assert.deepEqual(sentCmds, ["/media/file_2899059.mpg", "http://example.com/live/movie.m3u8"]);
+    assert.equal(fallbackRes.js.cmd, "http://example.com/live/movie.m3u8?token=xyz");
+  } finally {
+    (httpClient as any).request = originalRequest;
+  }
+});

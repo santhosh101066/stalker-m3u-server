@@ -16,7 +16,6 @@ class ServerManager {
   static getInstance(): ServerManager {
     if (!ServerManager.instance) {
       ServerManager.instance = new ServerManager();
-      ServerManager.instance.initProvider();
     }
     return ServerManager.instance;
   }

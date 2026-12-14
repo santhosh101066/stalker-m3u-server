@@ -656,6 +656,12 @@ export class StalkerAPI implements IProvider {
               response.startsWith("Authorization failed.")) ||
             response === "Authorization failed."
           ) {
+            if (params?.type === "series") {
+              logger.debug(
+                `[StalkerAPI] Portal returned "${response}" for type="series" on ${endpoint}; skipping token re-handshake.`,
+              );
+              return response;
+            }
             logger.warn(
               `[StalkerAPI] Auth failed (portal message) for ${endpoint}. Attempt ${attempts}/${maxAttempts}`,
             );
@@ -909,11 +915,14 @@ export class StalkerAPI implements IProvider {
       throw new Error("Valid item id or cmd is required to resolve movie link.");
     }
 
-    // Never override an explicit cmd with /media/file_${id}.mpg and never fall back
-    // to /media/file_${id}.mpg when an explicit cmd fails — doing so plays the wrong video.
-    const primaryCmd = explicitCmd || `/media/file_${id}.mpg`;
+    const isHttpUrlCmd = /^((ffmpeg|ffrt\d*)\s+)?https?:\/\//i.test(explicitCmd);
+    const fileCmd = hasValidId ? `/media/file_${id}.mpg` : "";
+    // Never override/fallback a non-HTTP explicit cmd (e.g. /media/file_X.mpg) to /media/file_${id}.mpg
+    // — doing so can play the wrong video. For HTTP URL cmds, try fileCmd first to avoid 23s+ portal hangs.
+    const primaryCmd = isHttpUrlCmd && fileCmd ? fileCmd : explicitCmd || fileCmd;
+    const fallbackCmd = isHttpUrlCmd && fileCmd && explicitCmd !== fileCmd ? explicitCmd : "";
 
-    const params = {
+    const baseParams = {
       type: "vod",
       action: "create_link",
       force_ch_link_check: "0",
@@ -921,15 +930,27 @@ export class StalkerAPI implements IProvider {
       download,
       forced_storage: "",
       series: Number(series),
-      cmd: primaryCmd,
     };
 
-    const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
-    const streamCmd = result?.js?.cmd || result?.cmd;
-    if (!streamCmd || typeof streamCmd !== "string" || !streamCmd.trim() || result?.js?.error === "nothing_to_play") {
-      throw new Error(result?.js?.error || `Stream URL not found for cmd (${primaryCmd})`);
+    const tryCreateLink = async (targetCmd: string) => {
+      const res: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
+        ...baseParams,
+        cmd: targetCmd,
+      });
+      const streamCmd = res?.js?.cmd || res?.cmd;
+      if (!streamCmd || typeof streamCmd !== "string" || !streamCmd.trim() || res?.js?.error === "nothing_to_play") {
+        throw new Error(res?.js?.error || `Stream URL not found for cmd (${targetCmd})`);
+      }
+      return res;
+    };
+
+    try {
+      return await tryCreateLink(primaryCmd);
+    } catch (err) {
+      if (!fallbackCmd) throw err;
+      logger.warn(`[StalkerAPI] Primary movie cmd (${primaryCmd}) failed (${err}); falling back to explicit HTTP cmd`);
+      return await tryCreateLink(fallbackCmd);
     }
-    return result;
   }
 
   async getSeriesLink({
@@ -949,10 +970,14 @@ export class StalkerAPI implements IProvider {
       throw new Error("Valid item id or cmd is required to resolve series link.");
     }
 
-    const defaultCmd = initialConfig.contextPath === "" ? String(id) : `/media/file_${id}.mpg`;
-    const primaryCmd = explicitCmd || defaultCmd;
+    const isHttpUrlCmd = /^((ffmpeg|ffrt\d*)\s+)?https?:\/\//i.test(explicitCmd);
+    const defaultCmd = hasValidId
+      ? (initialConfig.contextPath === "" ? String(id) : `/media/file_${id}.mpg`)
+      : "";
+    const primaryCmd = isHttpUrlCmd && defaultCmd ? defaultCmd : explicitCmd || defaultCmd;
+    const fallbackCmd = isHttpUrlCmd && defaultCmd && explicitCmd !== defaultCmd ? explicitCmd : "";
 
-    const params = {
+    const baseParams = {
       type: "vod",
       action: "create_link",
       force_ch_link_check: "0",
@@ -960,15 +985,27 @@ export class StalkerAPI implements IProvider {
       download,
       forced_stop_range: "",
       series: series,
-      cmd: primaryCmd,
     };
 
-    const result: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), params);
-    const streamCmd = result?.js?.cmd || result?.cmd;
-    if (!streamCmd || typeof streamCmd !== "string" || !streamCmd.trim() || result?.js?.error === "nothing_to_play") {
-      throw new Error(result?.js?.error || `Stream URL not found for series cmd (${primaryCmd})`);
+    const tryCreateLink = async (targetCmd: string) => {
+      const res: any = await this.makeRequest<Data<Programs<Video>>>(this.getPhpUrl(), {
+        ...baseParams,
+        cmd: targetCmd,
+      });
+      const streamCmd = res?.js?.cmd || res?.cmd;
+      if (!streamCmd || typeof streamCmd !== "string" || !streamCmd.trim() || res?.js?.error === "nothing_to_play") {
+        throw new Error(res?.js?.error || `Stream URL not found for series cmd (${targetCmd})`);
+      }
+      return res;
+    };
+
+    try {
+      return await tryCreateLink(primaryCmd);
+    } catch (err) {
+      if (!fallbackCmd) throw err;
+      logger.warn(`[StalkerAPI] Primary series cmd (${primaryCmd}) failed (${err}); falling back to explicit HTTP cmd`);
+      return await tryCreateLink(fallbackCmd);
     }
-    return result;
   }
 
   async getSeriesGroups() {
