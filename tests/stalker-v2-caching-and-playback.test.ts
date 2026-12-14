@@ -347,3 +347,59 @@ test("/api/v2/movie-link returns 404 when getMovieLink throws nothing_to_play", 
     serverManager.getProvider = origGetProvider;
   }
 });
+
+test("CatalogSyncService.syncBackfillBatch retries transient auth/429 failures and advances contiguous watermark cleanly", async () => {
+  const origGetProvider = serverManager.getProvider.bind(serverManager);
+  const origUpsert = catalogSyncService.upsertCatalogItemsDetailed.bind(catalogSyncService);
+
+  let getTokenCalls = 0;
+  const pageAttempts = new Map<number, number>();
+  const upsertedPages: number[] = [];
+
+  serverManager.getProvider = () =>
+    ({
+      isIdle: () => true,
+      getToken: async () => {
+        getTokenCalls++;
+        return "tok-1";
+      },
+      getMovies: async ({ page }: { page: number }) => {
+        const count = (pageAttempts.get(page) || 0) + 1;
+        pageAttempts.set(page, count);
+        // Page 11 fails once with Authorization failed, then succeeds on retry
+        if (page === 11 && count === 1) {
+          throw new Error("Authorization failed.");
+        }
+        // Page 13 fails all 3 attempts (initial + 2 retries) -> stays in failedPages while watermark stops at 13
+        if (page === 13) {
+          throw new Error("429 Too Many Requests");
+        }
+        return {
+          js: {
+            total_items: 1000,
+            max_page_items: 14,
+            data: [{ id: String(page * 100), name: `Movie ${page}` }],
+          },
+        };
+      },
+    }) as any;
+
+  catalogSyncService.upsertCatalogItemsDetailed = async (_pid, _type, _items, page) => {
+    upsertedPages.push(page);
+    return { newMovies: 1, newSeries: 0, totalNew: 1, newSamples: [] };
+  };
+
+  try {
+    const result = await catalogSyncService.syncBackfillBatch(17, "movie", 10, 5, true);
+    assert.ok(getTokenCalls >= 2, "Should warm token initially and refresh once after auth error");
+    assert.equal(result.pagesFetched, 4, "Pages 10, 11, 12, 14 should succeed");
+    assert.equal(result.nextPage, 13, "Watermark must stop at first uncompleted page (13)");
+    assert.deepEqual(result.failedPages, [], "Page 13 is at watermark so it will naturally be re-attempted next run");
+    assert.ok(upsertedPages.includes(11), "Page 11 should succeed after retry");
+    assert.ok(upsertedPages.includes(14), "Page 14 should complete concurrently");
+  } finally {
+    serverManager.getProvider = origGetProvider;
+    catalogSyncService.upsertCatalogItemsDetailed = origUpsert;
+  }
+});
+

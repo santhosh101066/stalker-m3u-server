@@ -12,8 +12,11 @@ import { searchEngineService } from "@/services/SearchEngineService";
 import { logger } from "@/utils/logger";
 
 const PAGE_DELAY_MS = 200;
+const MIN_BACKFILL_DELAY_MS = 140;
+const MAX_BACKFILL_DELAY_MS = 2000;
+const MAX_BACKFILL_CONCURRENCY = 3;
 const MAX_INCREMENTAL_PAGES = 10;
-const BACKFILL_PAGES_PER_RUN = 25;
+const BACKFILL_PAGES_PER_RUN = 45;
 const MAX_FULL_PAGES_PER_TYPE = 100_000;
 
 export interface CatalogBackfillState {
@@ -21,10 +24,17 @@ export interface CatalogBackfillState {
   seriesPage: number;
   movieDone: boolean;
   seriesDone: boolean;
+  failedMoviePages?: number[];
+  failedSeriesPages?: number[];
 }
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function jitteredDelay(baseMs: number): number {
+  const spread = baseMs * 0.25;
+  return Math.max(40, Math.round(baseMs - spread + Math.random() * spread * 2));
 }
 
 function parseAddedOrder(item: any, page: number, idx: number): number {
@@ -85,6 +95,12 @@ class CatalogSyncService {
       seriesPage: Math.max(1, Number(val.seriesPage) || 1),
       movieDone: Boolean(val.movieDone),
       seriesDone: Boolean(val.seriesDone),
+      failedMoviePages: Array.isArray(val.failedMoviePages)
+        ? val.failedMoviePages.map(Number).filter((n: number) => Number.isFinite(n) && n >= 1)
+        : [],
+      failedSeriesPages: Array.isArray(val.failedSeriesPages)
+        ? val.failedSeriesPages.map(Number).filter((n: number) => Number.isFinite(n) && n >= 1)
+        : [],
     };
   }
 
@@ -535,127 +551,241 @@ class CatalogSyncService {
     mediaType: "movie" | "series",
     startPage: number,
     batchPages = BACKFILL_PAGES_PER_RUN,
-    force = false
+    force = false,
+    priorFailedPages: number[] = []
   ): Promise<{
     pagesFetched: number;
     newItems: number;
     nextPage: number;
     done: boolean;
+    failedPages: number[];
   }> {
     const provider = serverManager.getProvider();
     let pagesFetched = 0;
     let newItems = 0;
-    let currentPage = Math.max(1, startPage);
+    let watermark = Math.max(1, startPage);
     let done = false;
-    const endPage = Math.min(currentPage + batchPages - 1, MAX_FULL_PAGES_PER_TYPE);
 
-    logger.info(
-      `[CatalogSync] [${mediaType}] Starting backfill batch (profile=${profileId}, pages=${currentPage}..${endPage})...`
-    );
-    let consecutiveErrors = 0;
+    const retrySeed = Array.from(
+      new Set(priorFailedPages.filter((p) => Number.isFinite(p) && p >= 1 && p < watermark))
+    ).sort((a, b) => a - b);
+    const remainingBudget = Math.max(0, batchPages - retrySeed.length);
+    const endPage = remainingBudget > 0
+      ? Math.min(watermark + remainingBudget - 1, MAX_FULL_PAGES_PER_TYPE)
+      : watermark - 1;
 
-    for (let page = currentPage; page <= endPage; page++) {
-      if (!force && (!this.isUserIdle(20_000) || !provider.isIdle(20_000))) {
-        logger.info(
-          `[CatalogSync] Pausing ${mediaType} backfill at page ${page} — server is handling user traffic`
-        );
-        break;
-      }
+    const candidatePages: number[] = [...retrySeed];
+    for (let p = watermark; p <= endPage; p++) {
+      candidatePages.push(p);
+    }
 
-      const fetchFn =
-        mediaType === "movie"
-          ? provider.getMovies.bind(provider)
-          : provider.getSeries.bind(provider);
-
-      let res: any;
-      try {
-        res = await fetchFn({
-          category: "*",
-          page,
-          movieId: 0,
-          seasonId: 0,
-          episodeId: 0,
-          search: "",
-          sort: "added",
-          priority: "background",
-        });
-        consecutiveErrors = 0;
-      } catch (err: any) {
-        consecutiveErrors++;
-        logger.warn(
-          `[CatalogSync] [${mediaType}] Backfill page ${page} failed (${consecutiveErrors}/3): ${err?.message || err}`
-        );
-        if (consecutiveErrors >= 3) {
-          if (mediaType === "series" && pagesFetched === 0 && currentPage === 1) {
-            logger.warn(`[CatalogSync] [series] Portal series endpoint unavailable on page 1; marking series backfill done`);
-            done = true;
-          } else {
-            logger.warn(`[CatalogSync] [${mediaType}] Skipping remaining backfill batch due to repeated failures`);
-          }
-          break;
-        }
-        await sleep(PAGE_DELAY_MS);
-        continue;
-      }
-
-      let list: any[] = res?.js?.data || [];
-      const totalItems = Number(res?.js?.total_items || 0);
-
-      if (mediaType === "series") {
-        list = list.filter(
-          (item: any) =>
-            item.is_series == 1 ||
-            item.is_series === "1" ||
-            item.is_series === true ||
-            (Array.isArray(item.series) && item.series.length > 0)
-        );
-      }
-
-      if (list.length === 0) {
-        done = true;
-        break;
-      }
-
-      const detailed = await this.upsertCatalogItemsDetailed(
-        profileId,
-        mediaType,
-        list,
-        page,
-        totalItems
-      );
-      const addedOnPage = detailed.totalNew;
-      pagesFetched++;
-      newItems += addedOnPage;
-      currentPage = page + 1;
-
-      const pageSize = Number(res?.js?.max_page_items || 14);
-      const estTotalPages =
-        totalItems > 0 ? Math.max(page, Math.ceil(totalItems / pageSize)) : endPage;
-      this.progress = {
-        ...this.progress,
-        phase: mediaType,
-        mode: "incremental",
-        currentPage: page,
-        totalPages: estTotalPages,
-        pagesSyncedThisRun: this.progress.pagesSyncedThisRun + 1,
-        newItemsThisRun: this.progress.newItemsThisRun + addedOnPage,
-        percent: Math.min(100, Math.round((page / Math.max(1, estTotalPages)) * 100)),
-      };
-      if (
-        (totalItems > 0 && page * pageSize >= totalItems) ||
-        page >= MAX_FULL_PAGES_PER_TYPE
-      ) {
-        done = true;
-        break;
-      }
-
-      await sleep(PAGE_DELAY_MS);
+    if (candidatePages.length === 0) {
+      return { pagesFetched: 0, newItems: 0, nextPage: watermark, done: watermark > MAX_FULL_PAGES_PER_TYPE, failedPages: [] };
     }
 
     logger.info(
-      `[CatalogSync] [${mediaType}] Completed backfill batch: pagesFetched=${pagesFetched}, newItems=${newItems}, nextPage=${currentPage}, done=${done}`
+      `[CatalogSync] [${mediaType}] Starting adaptive backfill batch (profile=${profileId}, pages=${candidatePages[0]}..${candidatePages[candidatePages.length - 1]}, count=${candidatePages.length}${retrySeed.length > 0 ? `, retries=${retrySeed.length}` : ""})...`
     );
-    return { pagesFetched, newItems, nextPage: currentPage, done };
+
+    const fetchFn =
+      mediaType === "movie"
+        ? provider.getMovies.bind(provider)
+        : provider.getSeries.bind(provider);
+
+    // Warm up / verify auth token once before dispatching bounded worker chunks
+    if (typeof (provider as any).getToken === "function") {
+      await (provider as any).getToken(false).catch(() => {});
+    }
+
+    let concurrency = 2;
+    let delayMs = 240;
+    let consecutiveChunkFailures = 0;
+    let reachedEnd = false;
+    let maxKnownTotalPages = 0;
+    const completedPages = new Set<number>();
+    const retryCountByPage = new Map<number, number>();
+    const pendingQueue: number[] = [...candidatePages];
+
+    while (pendingQueue.length > 0 && !reachedEnd) {
+      if (!force && (!this.isUserIdle(20_000) || !provider.isIdle(20_000))) {
+        logger.info(
+          `[CatalogSync] Pausing ${mediaType} backfill at watermark=${watermark} — server is handling user traffic`
+        );
+        break;
+      }
+
+      const chunk = pendingQueue.splice(0, concurrency);
+      let chunkHadThrottleOrAuth = false;
+      let chunkHadError = false;
+      let chunkSuccessCount = 0;
+
+      const results = await Promise.all(
+        chunk.map(async (page, workerIdx) => {
+          if (workerIdx > 0) {
+            await sleep(jitteredDelay(Math.round(delayMs / 2)));
+          }
+          try {
+            const res = await fetchFn({
+              category: "*",
+              page,
+              movieId: 0,
+              seasonId: 0,
+              episodeId: 0,
+              search: "",
+              sort: "added",
+              priority: "background",
+            });
+            return { page, ok: true as const, res, err: null };
+          } catch (err: any) {
+            return { page, ok: false as const, res: null, err };
+          }
+        })
+      );
+
+      for (const r of results) {
+        if (!r.ok) {
+          chunkHadError = true;
+          const msg = String(r.err?.message || r.err || "");
+          if (
+            msg.includes("429") ||
+            msg.includes("503") ||
+            msg.includes("Authorization") ||
+            msg.includes("401") ||
+            msg.includes("403")
+          ) {
+            chunkHadThrottleOrAuth = true;
+          }
+          const tries = (retryCountByPage.get(r.page) || 0) + 1;
+          retryCountByPage.set(r.page, tries);
+          if (tries <= 2) {
+            pendingQueue.push(r.page);
+          }
+          logger.warn(
+            `[CatalogSync] [${mediaType}] Backfill page ${r.page} failed (attempt ${tries}/2): ${msg}`
+          );
+          continue;
+        }
+
+        const rawList: any[] = r.res?.js?.data || [];
+        const totalItems = Number(r.res?.js?.total_items || 0);
+        const pageSize = Number(r.res?.js?.max_page_items || 14);
+        if (totalItems > 0) {
+          const estPages = Math.ceil(totalItems / pageSize);
+          if (estPages > maxKnownTotalPages) maxKnownTotalPages = estPages;
+        }
+
+        let list = rawList;
+        if (mediaType === "series") {
+          list = rawList.filter(
+            (item: any) =>
+              item.is_series == 1 ||
+              item.is_series === "1" ||
+              item.is_series === true ||
+              (Array.isArray(item.series) && item.series.length > 0)
+          );
+        }
+
+        if (rawList.length === 0 || list.length === 0) {
+          if (totalItems === 0 || (maxKnownTotalPages > 0 && r.page >= maxKnownTotalPages)) {
+            reachedEnd = true;
+            done = true;
+            completedPages.add(r.page);
+            continue;
+          }
+          // Portal returned transient empty list before totalItems end — treat as throttle/empty & retry once
+          chunkHadThrottleOrAuth = true;
+          const tries = (retryCountByPage.get(r.page) || 0) + 1;
+          retryCountByPage.set(r.page, tries);
+          if (tries <= 2) {
+            pendingQueue.push(r.page);
+          }
+          continue;
+        }
+
+        const detailed = await this.upsertCatalogItemsDetailed(
+          profileId,
+          mediaType,
+          list,
+          r.page,
+          totalItems
+        );
+        const addedOnPage = detailed.totalNew;
+        pagesFetched++;
+        newItems += addedOnPage;
+        chunkSuccessCount++;
+        completedPages.add(r.page);
+
+        const estTotalPages = maxKnownTotalPages > 0 ? Math.max(r.page, maxKnownTotalPages) : endPage;
+        this.progress = {
+          ...this.progress,
+          phase: mediaType,
+          mode: "incremental",
+          currentPage: r.page,
+          totalPages: estTotalPages,
+          pagesSyncedThisRun: this.progress.pagesSyncedThisRun + 1,
+          newItemsThisRun: this.progress.newItemsThisRun + addedOnPage,
+          percent: Math.min(100, Math.round((r.page / Math.max(1, estTotalPages)) * 100)),
+        };
+
+        if (
+          (totalItems > 0 && r.page * pageSize >= totalItems) ||
+          r.page >= MAX_FULL_PAGES_PER_TYPE
+        ) {
+          reachedEnd = true;
+          done = true;
+        }
+      }
+
+      // AIMD congestion control: back off on errors/throttling, gently ramp up on clean chunks
+      if (chunkHadThrottleOrAuth || chunkHadError) {
+        concurrency = 1;
+        delayMs = Math.min(MAX_BACKFILL_DELAY_MS, delayMs * 2);
+        if (chunkSuccessCount === 0) {
+          consecutiveChunkFailures++;
+        } else {
+          consecutiveChunkFailures = 0;
+        }
+        if (consecutiveChunkFailures >= 3) {
+          if (mediaType === "series" && pagesFetched === 0 && startPage === 1) {
+            logger.warn(
+              `[CatalogSync] [series] Portal series endpoint unavailable on page 1; marking series backfill done`
+            );
+            done = true;
+          } else {
+            logger.warn(
+              `[CatalogSync] [${mediaType}] Skipping remaining backfill batch due to repeated failures`
+            );
+          }
+          break;
+        }
+        if (chunkHadThrottleOrAuth && typeof (provider as any).getToken === "function") {
+          await (provider as any).getToken(false).catch(() => {});
+        }
+        await sleep(jitteredDelay(delayMs));
+      } else {
+        consecutiveChunkFailures = 0;
+        concurrency = Math.min(MAX_BACKFILL_CONCURRENCY, concurrency + 1);
+        delayMs = Math.max(MIN_BACKFILL_DELAY_MS, Math.round(delayMs * 0.85));
+        if (pendingQueue.length > 0 && !reachedEnd) {
+          await sleep(jitteredDelay(delayMs));
+        }
+      }
+    }
+
+    // Advance contiguous watermark so out-of-order completions never skip failed pages
+    while (completedPages.has(watermark)) {
+      watermark++;
+    }
+
+    // Persist any uncompleted pages below watermark (or attempted beyond watermark) for next tick retry
+    const failedPages = Array.from(retryCountByPage.keys())
+      .filter((p) => !completedPages.has(p) && p < watermark)
+      .sort((a, b) => a - b);
+
+    logger.info(
+      `[CatalogSync] [${mediaType}] Completed adaptive backfill batch: pagesFetched=${pagesFetched}, newItems=${newItems}, nextPage=${watermark}, failedQueued=${failedPages.length}, done=${done}`
+    );
+    return { pagesFetched, newItems, nextPage: watermark, done, failedPages };
   }
 
   public async runSync(
@@ -700,6 +830,8 @@ class CatalogSyncService {
           seriesPage: 1,
           movieDone: true,
           seriesDone: true,
+          failedMoviePages: [],
+          failedSeriesPages: [],
         };
         await this.saveBackfillState(profileId, backfillState);
       } else {
@@ -710,11 +842,13 @@ class CatalogSyncService {
             "movie",
             Math.max(backfillState.moviePage, movieRes.pagesFetched + 1),
             BACKFILL_PAGES_PER_RUN,
-            force
+            force,
+            backfillState.failedMoviePages || []
           );
           backfillMovies = { pagesFetched: bf.pagesFetched, newItems: bf.newItems };
           backfillState.moviePage = bf.nextPage;
           backfillState.movieDone = bf.done;
+          backfillState.failedMoviePages = bf.failedPages;
           await this.saveBackfillState(profileId, backfillState);
         }
         if (!backfillState.seriesDone) {
@@ -723,11 +857,13 @@ class CatalogSyncService {
             "series",
             Math.max(backfillState.seriesPage, seriesRes.pagesFetched + 1),
             BACKFILL_PAGES_PER_RUN,
-            force
+            force,
+            backfillState.failedSeriesPages || []
           );
           backfillSeries = { pagesFetched: bf.pagesFetched, newItems: bf.newItems };
           backfillState.seriesPage = bf.nextPage;
           backfillState.seriesDone = bf.done;
+          backfillState.failedSeriesPages = bf.failedPages;
           await this.saveBackfillState(profileId, backfillState);
         }
       }

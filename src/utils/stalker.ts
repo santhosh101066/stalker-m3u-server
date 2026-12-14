@@ -19,7 +19,7 @@ import pLimit from "p-limit";
 import { logger } from "@/utils/logger";
 
 const requestLimit = pLimit(5);
-const backgroundLimit = pLimit(1);
+const backgroundLimit = pLimit(3);
 
 async function httpRequest<T = any>(
   url: string,
