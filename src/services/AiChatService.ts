@@ -1,6 +1,7 @@
 import axios from "axios";
 import { Op, Sequelize } from "sequelize";
 import { CatalogItem } from "@/models/CatalogItem";
+import { searchEngineService } from "@/services/SearchEngineService";
 import { ErrorReport } from "@/models/ErrorReport";
 import { Genre } from "@/models/Genre";
 import { User } from "@/models/User";
@@ -892,11 +893,21 @@ class AiChatService {
         catWhere[Op.and] = coreTokens.length > 1 ? [{ [Op.or]: coreConditions }] : coreConditions;
       }
 
-      const catRows = await CatalogItem.findAll({
+      let catRows: any[] = await CatalogItem.findAll({
         where: catWhere,
         order: [["addedOrder", "DESC"]],
         limit: 60,
       });
+      if (catRows.length === 0) {
+        catRows = await searchEngineService.findCatalogRowsLike({
+          profileId: params.profileId,
+          mediaType: effectiveMediaType === "movie" || effectiveMediaType === "series" ? effectiveMediaType : undefined,
+          categoryIds: matchedRawCategoryIds.slice(0, 10),
+          allowAdult: params.allowAdult,
+          search: coreTokens.join(" "),
+          limit: 60,
+        });
+      }
       localRowCount += catRows.length;
       for (const r of catRows) {
         pushCard(formatCatalogCard(r));
@@ -924,11 +935,20 @@ class AiChatService {
         where.isAdult = false;
       }
 
-      const rows = await CatalogItem.findAll({
+      let rows: any[] = await CatalogItem.findAll({
         where,
         order: [["addedOrder", "DESC"]],
         limit: 80,
       });
+      if (rows.length === 0) {
+        rows = await searchEngineService.findCatalogRowsLike({
+          profileId: params.profileId,
+          mediaType: effectiveMediaType === "movie" || effectiveMediaType === "series" ? effectiveMediaType : undefined,
+          allowAdult: params.allowAdult,
+          search: searchTokens.join(" "),
+          limit: 80,
+        });
+      }
       localRowCount += rows.length;
       for (const r of rows) {
         pushCard(formatCatalogCard(r));
@@ -1316,11 +1336,20 @@ class AiChatService {
       where.mediaType = params.mediaType;
     }
 
-    const rows = await CatalogItem.findAll({
+    let rows: any[] = await CatalogItem.findAll({
       where,
       order: [["addedOrder", "DESC"]],
       limit: limit * 2,
     });
+    if (rows.length === 0) {
+      rows = await searchEngineService.findCatalogRowsLike({
+        profileId: params.profileId,
+        mediaType: params.mediaType === "movie" || params.mediaType === "series" ? params.mediaType : undefined,
+        categoryIds: rawCatId !== "*" ? [rawCatId] : undefined,
+        allowAdult: params.allowAdult,
+        limit: limit * 2,
+      });
+    }
     const localCards = rows
       .map(formatCatalogCard)
       .map(enrichAndFilter)
@@ -1455,11 +1484,20 @@ class AiChatService {
         };
         if (!params.allowAdult) where.isAdult = false;
         if (mediaType) where.mediaType = mediaType;
-        const rows = await CatalogItem.findAll({
+        let rows: any[] = await CatalogItem.findAll({
           where,
           order: [["addedOrder", "DESC"]],
           limit: limit * 3,
         });
+        if (rows.length === 0) {
+          rows = await searchEngineService.findCatalogRowsLike({
+            profileId: params.profileId,
+            mediaType,
+            categoryIds: matchedCats.slice(0, 8).map((c) => c.rawId),
+            allowAdult: params.allowAdult,
+            limit: limit * 3,
+          });
+        }
         cards = rows
           .map(enrichAndFilter)
           .filter((c): c is NonNullable<typeof c> => c !== null)
@@ -1471,11 +1509,19 @@ class AiChatService {
       const where: any = { profileId: params.profileId };
       if (!params.allowAdult) where.isAdult = false;
       if (mediaType) where.mediaType = mediaType;
-      const rows = await CatalogItem.findAll({
+      let rows: any[] = await CatalogItem.findAll({
         where,
         order: [["addedOrder", "DESC"]],
         limit: limit * 3,
       });
+      if (rows.length === 0) {
+        rows = await searchEngineService.findCatalogRowsLike({
+          profileId: params.profileId,
+          mediaType,
+          allowAdult: params.allowAdult,
+          limit: limit * 3,
+        });
+      }
       cards = rows
         .map(enrichAndFilter)
         .filter((c): c is NonNullable<typeof c> => c !== null)
@@ -2468,7 +2514,16 @@ class AiChatService {
             const where: any = { profileId };
             if (args.mediaId) where.externalId = String(args.mediaId);
             else if (args.title) where.title = { [Op.like]: `%${String(args.title).trim()}%` };
-            const found = await CatalogItem.findOne({ where });
+            let found: any = await CatalogItem.findOne({ where });
+            if (!found) {
+              const meiliHits = await searchEngineService.findCatalogRowsLike({
+                profileId,
+                externalId: args.mediaId ? String(args.mediaId) : undefined,
+                search: args.title ? String(args.title).trim() : undefined,
+                limit: 1,
+              });
+              found = meiliHits[0] || null;
+            }
             result = found
               ? {
                   found: true,

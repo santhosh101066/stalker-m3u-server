@@ -665,6 +665,10 @@ export class XtreamClient implements IProvider {
     };
   }
 
+  markInteractiveTraffic() {
+    this.lastRequestTime = Date.now();
+  }
+
   isIdle(thresholdMs: number = 30000) {
     return Date.now() - this.lastRequestTime > thresholdMs;
   }

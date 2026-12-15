@@ -38,6 +38,9 @@ uploads
 data/
 downloads/
 .ui-cache/
+meili_data/
+meilisearch.log
+dev-server.log
 
 # Built UI assets (synced via Docker build or npm run ui:sync)
 public/*

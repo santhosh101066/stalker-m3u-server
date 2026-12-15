@@ -8,6 +8,7 @@ import { serverManager } from "@/serverManager";
 import { Channel, EPG_List, Genre } from "@/types/types";
 import { initialConfig } from "@/config/server";
 import { ConfigProfile } from "@/models/ConfigProfile";
+import { catalogSyncService } from "@/services/CatalogSyncService";
 
 const CACHE_DURATION_MS = 12 * 60 * 60 * 1000;
 
@@ -167,18 +168,23 @@ export async function fetchAndCacheEpg(): Promise<EpgCache> {
     return genreTitle && groupSet.has(genreTitle);
   });
 
-  const CONCURRENCY_LIMIT = 5; // Reduced slightly to give CPU breathing room
+  const CONCURRENCY_LIMIT = 2; // Gentle concurrency to avoid saturating portal rate limits
   const epgData: Record<string, EPG_List[]> = {}; // Directly push to final object
 
   console.log(`Starting EPG fetch for ${filteredChannels.length} channels...`);
 
   for (let i = 0; i < filteredChannels.length; i += CONCURRENCY_LIMIT) {
+    if (!catalogSyncService.isUserIdle(15_000) || !serverManager.getProvider().isIdle(15_000)) {
+      console.log(`[EPG] Pausing background EPG fetch at ${i}/${filteredChannels.length} — user traffic active`);
+      return { timestamp: new Date(0), data: epgData };
+    }
+
     const chunk = filteredChannels.slice(i, i + CONCURRENCY_LIMIT);
 
     const chunkResults = await Promise.all(
       chunk.map(async (channel) => {
         try {
-          const epg = await serverManager.getProvider().getEPG(channel.id);
+          const epg = await serverManager.getProvider().getEPG(channel.id, undefined, "background");
           return { id: channel.id, epg: epg.js || [] };
         } catch (error) {
           console.error(`Error for ${channel.id}:`, error);

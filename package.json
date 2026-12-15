@@ -7,6 +7,7 @@
     "build": "tsup",
     "start": "node dist/server.js",
     "migrate": "ts-node -r tsconfig-paths/register src/utils/migration.ts",
+    "test": "TS_NODE_TRANSPILE_ONLY=1 node --test -r ts-node/register -r tsconfig-paths/register tests/*.test.ts",
     "ui:sync": "node scripts/sync-ui.mjs"
   },
   "author": "",

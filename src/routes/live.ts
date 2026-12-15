@@ -423,9 +423,13 @@ export const liveRoutes: ServerRoute[] = [
         }
 
         if (!allowAdult) {
-          const channel = id
+          let channel: any = id
             ? await Channel.findOne({ where: { id: String(id) } })
             : await Channel.findOne({ where: { cmd: String(cmd) } });
+          if (!channel && id) {
+            const { searchEngineService } = await import("@/services/SearchEngineService");
+            channel = await searchEngineService.findChannel(String(id));
+          }
           if (channel && String(channel.censored) === "1") {
             return h
               .response({

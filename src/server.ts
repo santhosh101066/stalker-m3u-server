@@ -1,8 +1,6 @@
+import "dotenv/config";
 import dotenv from "dotenv";
 import path from "path";
-
-// Load default local .env first
-dotenv.config();
 
 // If DATABASE_PATH is set (such as inside Docker mounted volume /app/data/database.sqlite),
 // also load .env from that mounted volume directory if present, allowing persistent env overrides.
@@ -105,14 +103,18 @@ const init = async () => {
     const path = request.path;
 
     if (
-      path.startsWith("/api/v2/media") ||
-      path.startsWith("/api/v2/genres") ||
-      path.startsWith("/api/live") ||
+      (path.startsWith("/api/") &&
+        !path.startsWith("/api/notifications") &&
+        !path.startsWith("/api/v2/catalog/sync-status")) ||
+      path.startsWith("/v2/") ||
       path.startsWith("/live/") ||
       path.startsWith("/movie/") ||
-      path.startsWith("/series/")
+      path.startsWith("/series/") ||
+      path.startsWith("/live.m3u8") ||
+      path.startsWith("/player/")
     ) {
       catalogSyncService.markUserTraffic();
+      serverManager.getProvider().markInteractiveTraffic?.();
     }
     
     // Skip auth for static pages, media streams, image proxies, video stream proxies, and authorization endpoints

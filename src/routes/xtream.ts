@@ -2,6 +2,7 @@ import { ServerRoute } from "@hapi/hapi";
 import { Channel } from "@/models/Channel";
 import { ConfigProfile } from "@/models/ConfigProfile";
 import { liveStreamService } from "@/services/LiveStreamService";
+import { searchEngineService } from "@/services/SearchEngineService";
 import { serverManager } from "@/serverManager";
 import { logger } from "@/utils/logger";
 import { initialConfig } from "@/config/server";
@@ -18,11 +19,14 @@ export const xtreamRoutes: ServerRoute[] = [
         where: { isActive: true },
       });
       const profileId = activeProfile ? activeProfile.id : 1;
-      const channel = await Channel.findOne({
+      let channel: any = await Channel.findOne({
         where: {
           id: [streamId, `${profileId}_${streamId}`],
         },
       });
+      if (!channel) {
+        channel = await searchEngineService.findChannel(streamId, profileId);
+      }
       if (!channel) {
         return h.response("Channel not found").code(404);
       }
@@ -71,11 +75,14 @@ export const xtreamRoutes: ServerRoute[] = [
         where: { isActive: true },
       });
       const profileId = activeProfile ? activeProfile.id : 1;
-      const channel = await Channel.findOne({
+      let channel: any = await Channel.findOne({
         where: {
           id: [streamId, `${profileId}_${streamId}`],
         },
       });
+      if (!channel) {
+        channel = await searchEngineService.findChannel(streamId, profileId);
+      }
       if (!channel) {
         return h.response("Channel not found").code(404);
       }

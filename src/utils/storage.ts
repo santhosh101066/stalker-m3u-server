@@ -2,6 +2,7 @@ import { Channel } from "../models/Channel";
 import { Genre, GenreType } from "../models/Genre";
 import { EpgCache } from "../models/EpgCache";
 import { Op } from "sequelize";
+import { searchEngineService } from "../services/SearchEngineService";
 
 export async function writeJSON(filename: string, data: any) {
   try {
@@ -42,10 +43,6 @@ export async function writeChannels(
       return;
     }
 
-    if (profileId !== undefined) {
-      await Channel.destroy({ where: { profileId } });
-    }
-
     const prefix = profileId !== undefined ? `${profileId}_` : ``;
     const channelsToInsert = channels.map((channel) => ({
       ...channel,
@@ -53,17 +50,28 @@ export async function writeChannels(
       profileId: profileId !== undefined ? profileId : null,
     }));
 
-    await Channel.bulkCreate(channelsToInsert, {
-      updateOnDuplicate: [
-        "name",
-        "cmd",
-        "logo",
-        "tv_genre_id",
-        "censored",
-        "number",
-        "profileId",
-      ],
-    });
+    // Sync refreshed channels into Meilisearch; only persist to SQLite if Meilisearch is unavailable
+    if (await searchEngineService.isAvailable()) {
+      if (profileId !== undefined) {
+        await searchEngineService.deleteChannelsByProfile(profileId).catch(() => {});
+      }
+      await searchEngineService.upsertChannels(channelsToInsert).catch(() => {});
+    } else {
+      if (profileId !== undefined) {
+        await Channel.destroy({ where: { profileId } });
+      }
+      await Channel.bulkCreate(channelsToInsert, {
+        updateOnDuplicate: [
+          "name",
+          "cmd",
+          "logo",
+          "tv_genre_id",
+          "censored",
+          "number",
+          "profileId",
+        ],
+      });
+    }
   } catch (error) {
     console.error("Error writing channels to database:", error);
     throw error;
@@ -72,6 +80,11 @@ export async function writeChannels(
 
 export async function readChannels(profileId?: number): Promise<any[]> {
   try {
+    const meiliChannels = await searchEngineService.getAllChannels(profileId);
+    if (meiliChannels.length > 0) {
+      return meiliChannels;
+    }
+
     const channels = await Channel.findAll({
       where: profileId !== undefined ? { profileId } : {},
       raw: true,

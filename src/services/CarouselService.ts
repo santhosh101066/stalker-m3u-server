@@ -1,6 +1,7 @@
 import axios from "axios";
 import { Op } from "sequelize";
 import { CatalogItem } from "@/models/CatalogItem";
+import { searchEngineService } from "@/services/SearchEngineService";
 import { Genre } from "@/models/Genre";
 import { SystemConfig } from "@/models/SystemConfig";
 import { User } from "@/models/User";
@@ -437,7 +438,7 @@ class CarouselService {
         }
       }
 
-      const [priorityRows, recentRows] = await Promise.all([
+      let [priorityRows, recentRows] = await Promise.all([
         priorityGenreIds.length > 0
           ? CatalogItem.findAll({
               where: {
@@ -458,6 +459,22 @@ class CarouselService {
           limit: 80,
         }),
       ]);
+
+      if (priorityRows.length === 0 && priorityGenreIds.length > 0) {
+        priorityRows = (await searchEngineService.findCatalogRowsLike({
+          profileId,
+          categoryIds: priorityGenreIds,
+          allowAdult: false,
+          limit: 80,
+        })) as any[];
+      }
+      if (recentRows.length === 0) {
+        recentRows = (await searchEngineService.findCatalogRowsLike({
+          profileId,
+          allowAdult: false,
+          limit: 80,
+        })) as any[];
+      }
 
       const rowMap = new Map<string, CatalogItem>();
       for (const r of [...priorityRows, ...recentRows]) {
@@ -816,11 +833,19 @@ class CarouselService {
             )
           );
           if (langGenreIds.length > 0) {
-            const extraRows = await CatalogItem.findAll({
+            let extraRows: any[] = await CatalogItem.findAll({
               where: { profileId, isAdult: false, categoryId: { [Op.in]: langGenreIds } },
               order: [["addedOrder", "DESC"]],
               limit: 60,
             });
+            if (extraRows.length === 0) {
+              extraRows = await searchEngineService.findCatalogRowsLike({
+                profileId,
+                categoryIds: langGenreIds,
+                allowAdult: false,
+                limit: 60,
+              });
+            }
             const extraClean = extraRows
               .map(toCleanCandidate)
               .filter(

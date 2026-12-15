@@ -3,11 +3,13 @@ import { serverManager } from "@/serverManager";
 import { catalogSyncService } from "@/services/CatalogSyncService";
 import { carouselService } from "@/services/CarouselService";
 import { downloadQueueService } from "@/services/DownloadQueueService";
+import { searchEngineService } from "@/services/SearchEngineService";
 import { logger } from "@/utils/logger";
 
 const EPG_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const CATALOG_SYNC_INTERVAL_MS = 30 * 60 * 1000;
 const BACKFILL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const MAX_IDLE_BACKFILL_BATCHES_PER_TICK = 5;
 const CAROUSEL_UPDATE_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const IDLE_THRESHOLD_MS = 30 * 1000;
 const CHECK_INTERVAL_MS = 5 * 60 * 1000;
@@ -24,6 +26,17 @@ class BackgroundJobService {
     logger.info(
       `[BackgroundJobService] Starting background job service (check every ${CHECK_INTERVAL_MS / 60000}m, catalog sync every ${CATALOG_SYNC_INTERVAL_MS / 60000}m, EPG every ${EPG_UPDATE_INTERVAL_MS / 3600000}h)...`
     );
+
+    // Kick off a gentle initial Meilisearch index sync 15s after startup if idle
+    setTimeout(() => {
+      if (catalogSyncService.isUserIdle(15_000) && serverManager.getProvider().isIdle(15_000)) {
+        searchEngineService
+          .syncFromSqliteInBackground(
+            () => catalogSyncService.isUserIdle(15_000) && serverManager.getProvider().isIdle(15_000)
+          )
+          .catch(() => {});
+      }
+    }, 15_000);
 
     // Kick off a gentle initial check 30s after startup if catalog is empty
     setTimeout(() => {
@@ -48,6 +61,10 @@ class BackgroundJobService {
   }
 
   private async checkInitialCatalogSync() {
+    if (!catalogSyncService.isUserIdle(30_000) || !serverManager.getProvider().isIdle(30_000)) {
+      logger.info("[BackgroundJobService] Startup catalog check deferred — user traffic active.");
+      return;
+    }
     logger.info("[BackgroundJobService] Running startup catalog check...");
     try {
       const status = await catalogSyncService.getStatus();
@@ -79,6 +96,11 @@ class BackgroundJobService {
     try {
       await this.checkAndUpdateEpg();
       await this.checkAndSyncCatalog();
+      if (catalogSyncService.isUserIdle(15_000) && serverManager.getProvider().isIdle(15_000)) {
+        await searchEngineService.syncFromSqliteInBackground(
+          () => catalogSyncService.isUserIdle(15_000) && serverManager.getProvider().isIdle(15_000)
+        );
+      }
       await this.checkAndRefreshCarousel();
       await downloadQueueService.cleanupExpiredAndDiskSpace();
       logger.info("[BackgroundJobService] Scheduled job tick completed.");
@@ -97,16 +119,42 @@ class BackgroundJobService {
       ? BACKFILL_SYNC_INTERVAL_MS
       : CATALOG_SYNC_INTERVAL_MS;
     if (now - this.lastCatalogSyncMs < requiredInterval) return;
-    if (!serverManager.getProvider().isIdle(IDLE_THRESHOLD_MS)) {
-      logger.debug("[BackgroundJobService] Catalog sync deferred — server busy");
+    if (
+      !catalogSyncService.isUserIdle(IDLE_THRESHOLD_MS) ||
+      !serverManager.getProvider().isIdle(IDLE_THRESHOLD_MS)
+    ) {
+      logger.debug("[BackgroundJobService] Catalog sync deferred — server or user busy");
       return;
     }
 
     logger.info("[BackgroundJobService] Starting scheduled catalog sync...");
     try {
-      const res = await catalogSyncService.runSync("incremental");
+      let res = await catalogSyncService.runSync("incremental");
       this.lastCatalogSyncMs = Date.now();
       logger.info(`[BackgroundJobService] Scheduled catalog sync completed: ${JSON.stringify(res)}`);
+
+      // When the server remains idle and backfill is still pending, drain additional bounded batches
+      let extraBatches = 0;
+      while (
+        extraBatches < MAX_IDLE_BACKFILL_BATCHES_PER_TICK &&
+        !catalogSyncService.isSyncRunning() &&
+        catalogSyncService.isUserIdle(IDLE_THRESHOLD_MS) &&
+        serverManager.getProvider().isIdle(IDLE_THRESHOLD_MS)
+      ) {
+        const nextStatus = await catalogSyncService.getStatus().catch(() => null);
+        const stillNeedsBackfill = Boolean(
+          nextStatus && (!nextStatus.backfill?.movieDone || !nextStatus.backfill?.seriesDone)
+        );
+        if (!stillNeedsBackfill) break;
+
+        extraBatches++;
+        logger.info(
+          `[BackgroundJobService] Server idle — running follow-up backfill batch #${extraBatches}/${MAX_IDLE_BACKFILL_BATCHES_PER_TICK}...`
+        );
+        res = await catalogSyncService.runSync("incremental");
+        this.lastCatalogSyncMs = Date.now();
+        logger.info(`[BackgroundJobService] Follow-up catalog sync #${extraBatches} completed: ${JSON.stringify(res)}`);
+      }
     } catch (err) {
       logger.error(`[BackgroundJobService] Catalog sync error: ${err}`);
     }
