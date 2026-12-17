@@ -82,6 +82,7 @@ const isAdultGroup = (group: any): boolean => {
 interface UserAccess {
   allowedGroups: string[] | null;
   allowAdult: boolean;
+  preferredLanguage?: string;
 }
 
 const getUserAccess = async (request: any): Promise<UserAccess> => {
@@ -100,6 +101,7 @@ const getUserAccess = async (request: any): Promise<UserAccess> => {
             ? user.preferences.groups
             : null,
           allowAdult: user.preferences?.allowAdult === true,
+          preferredLanguage: String(user.preferences?.preferredLanguage || "").trim() || undefined,
         };
       }
     }
@@ -1591,14 +1593,20 @@ export const stalkerV2: ServerRoute[] = [
         return h.response({ error: "Unauthorized" }).code(401);
       }
       try {
-        const query = request.query as { q?: string; limit?: string };
+        const query = request.query as { q?: string; limit?: string; mediaType?: string };
         const q = String(query.q || "").trim();
         if (q.length < 2) {
           return { success: true, query: q, items: [], processingTimeMs: 0, engine: "meilisearch" };
         }
+        const rawType = String(query.mediaType || "").trim().toLowerCase();
+        const mediaType =
+          rawType === "movie" || rawType === "series" || rawType === "tv"
+            ? (rawType as "movie" | "series" | "tv")
+            : undefined;
         const profileId = await getActiveProfileId();
+        const userAccess = await getUserAccess(request);
         const allowAdult = await getUserAdultAccess(request);
-        const allowedChannelGroups = (await getAllowedGroupsForUser(request)) ?? initialConfig.groups;
+        const allowedChannelGroups = userAccess.allowedGroups ?? initialConfig.groups;
         const limit = query.limit ? Math.min(Math.max(1, Number(query.limit) || 12), 30) : 12;
 
         const result = await searchEngineService.quickSearch({
@@ -1607,6 +1615,8 @@ export const stalkerV2: ServerRoute[] = [
           allowAdult,
           allowedChannelGroups,
           limit,
+          mediaType,
+          preferredLanguage: userAccess.preferredLanguage,
         });
 
         const mappedItems = result.items.map((item) =>

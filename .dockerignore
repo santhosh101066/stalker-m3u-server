@@ -10,3 +10,6 @@ database.sqlite*
 *.tar
 data
 channels.json
+meili_data
+uploads
+.agent

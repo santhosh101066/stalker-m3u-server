@@ -1106,6 +1106,8 @@ class SearchEngineService {
     allowAdult: boolean;
     allowedChannelGroups?: string[];
     limit?: number;
+    mediaType?: "movie" | "series" | "tv";
+    preferredLanguage?: string;
   }): Promise<{
     items: Array<{
       id: string;
@@ -1133,41 +1135,61 @@ class SearchEngineService {
 
     if (await this.isAvailable()) {
       try {
+        const scopedMediaType = params.mediaType;
+        const includeCatalog = !scopedMediaType || scopedMediaType === "movie" || scopedMediaType === "series";
+        const includeChannels = !scopedMediaType || scopedMediaType === "tv";
+
         const catFilters = [`profileId = ${params.profileId}`];
         if (!params.allowAdult) catFilters.push("isAdult = false");
+        if (scopedMediaType === "movie" || scopedMediaType === "series") {
+          catFilters.push(`mediaType = "${scopedMediaType}"`);
+        }
 
         const chFilters = [`profileId = ${params.profileId}`];
         if (!params.allowAdult) chFilters.push('censored != "1"');
 
-        const catalogLimit = Math.max(8, Math.ceil(limit * 0.75));
-        const channelLimit = Math.max(4, Math.ceil(limit * 0.35));
+        const prefLang = String(params.preferredLanguage || "").trim().toLowerCase();
+        const fetchMultiplier = prefLang ? 3 : 1;
+
+        const catalogLimit =
+          scopedMediaType === "movie" || scopedMediaType === "series"
+            ? Math.min(limit * fetchMultiplier, 40)
+            : Math.max(8, Math.ceil(limit * 0.75 * fetchMultiplier));
+        const channelLimit =
+          scopedMediaType === "tv"
+            ? Math.min(limit * fetchMultiplier, 40)
+            : Math.max(4, Math.ceil(limit * 0.35 * fetchMultiplier));
 
         const [catRes, chRes] = await Promise.all([
-          fetch(`${this.baseUrl}/indexes/${INDEX_NAME}/search`, {
-            method: "POST",
-            headers: this.headers(),
-            body: JSON.stringify({
-              q: cleanQ,
-              filter: catFilters,
-              sort: ["addedOrder:desc"],
-              limit: catalogLimit,
-            }),
-            signal: AbortSignal.timeout(2000),
-          }),
-          fetch(`${this.baseUrl}/indexes/${CHANNELS_INDEX_NAME}/search`, {
-            method: "POST",
-            headers: this.headers(),
-            body: JSON.stringify({
-              q: cleanQ,
-              filter: chFilters,
-              limit: channelLimit,
-            }),
-            signal: AbortSignal.timeout(2000),
-          }),
+          includeCatalog
+            ? fetch(`${this.baseUrl}/indexes/${INDEX_NAME}/search`, {
+                method: "POST",
+                headers: this.headers(),
+                body: JSON.stringify({
+                  q: cleanQ,
+                  filter: catFilters,
+                  sort: ["addedOrder:desc"],
+                  limit: catalogLimit,
+                }),
+                signal: AbortSignal.timeout(2000),
+              })
+            : Promise.resolve(null),
+          includeChannels
+            ? fetch(`${this.baseUrl}/indexes/${CHANNELS_INDEX_NAME}/search`, {
+                method: "POST",
+                headers: this.headers(),
+                body: JSON.stringify({
+                  q: cleanQ,
+                  filter: chFilters,
+                  limit: channelLimit,
+                }),
+                signal: AbortSignal.timeout(2000),
+              })
+            : Promise.resolve(null),
         ]);
 
-        const catJson: any = catRes.ok ? await catRes.json() : { hits: [] };
-        const chJson: any = chRes.ok ? await chRes.json() : { hits: [] };
+        const catJson: any = catRes && catRes.ok ? await catRes.json() : { hits: [] };
+        const chJson: any = chRes && chRes.ok ? await chRes.json() : { hits: [] };
 
         const catalogHits = Array.isArray(catJson.hits) ? catJson.hits : [];
         const channelHits = Array.isArray(chJson.hits) ? chJson.hits : [];
@@ -1210,10 +1232,7 @@ class SearchEngineService {
           };
         });
 
-        const allowedSet =
-          params.allowedChannelGroups && params.allowedChannelGroups.length > 0
-            ? new Set(params.allowedChannelGroups)
-            : null;
+        const ADULT_CHANNEL_RE = /\b(adult|xxx|18\+|for\s*adults|porn|erotic)\b/i;
 
         const channelItems = channelHits
           .map((ch: any) => {
@@ -1223,10 +1242,10 @@ class SearchEngineService {
               genreMap.get(`channel:${genreId}`) ||
               genreMap.get(genreId) ||
               "Live TV";
-            if (allowedSet && categoryName && !allowedSet.has(categoryName)) {
+            const title = String(ch.name || "").trim();
+            if (!params.allowAdult && (String(ch.censored) === "1" || ADULT_CHANNEL_RE.test(categoryName) || ADULT_CHANNEL_RE.test(title))) {
               return null;
             }
-            const title = String(ch.name || "").trim();
             const logo = ch.logo ? String(ch.logo).trim() : null;
             return {
               id: String(ch.id || ""),
@@ -1244,11 +1263,29 @@ class SearchEngineService {
           })
           .filter((c: any): c is NonNullable<typeof c> => c !== null);
 
-        // Interleave/combine keeping catalog matches first and TV matches visible
-        const combined = [
-          ...catalogItems.slice(0, Math.max(6, limit - Math.min(channelItems.length, 4))),
-          ...channelItems.slice(0, 4),
-        ].slice(0, limit);
+        const sortByPrefLang = (list: any[]): any[] => {
+          if (!prefLang) return list;
+          const matchesLang = (item: any) => {
+            const cat = String(item?.categoryName || "").toLowerCase();
+            const ttl = String(item?.title || "").toLowerCase();
+            return cat.includes(prefLang) || ttl.includes(prefLang);
+          };
+          return [...list].sort((a, b) => Number(matchesLang(b)) - Number(matchesLang(a)));
+        };
+
+        const rankedCatalog = sortByPrefLang(catalogItems);
+        const rankedChannels = sortByPrefLang(channelItems);
+
+        // Interleave/combine keeping catalog matches first and TV matches visible when unscoped
+        const combined =
+          params.mediaType === "movie" || params.mediaType === "series"
+            ? rankedCatalog.slice(0, limit)
+            : params.mediaType === "tv"
+              ? rankedChannels.slice(0, limit)
+              : [
+                  ...rankedCatalog.slice(0, Math.max(6, limit - Math.min(rankedChannels.length, 4))),
+                  ...rankedChannels.slice(0, 4),
+                ].slice(0, limit);
 
         const processingTimeMs = Math.max(
           Number(catJson.processingTimeMs || 0),
@@ -1262,11 +1299,66 @@ class SearchEngineService {
     }
 
     // Minimal SQLite fallback if Meilisearch is down
+    if (params.mediaType === "tv") {
+      const ADULT_CHANNEL_RE = /\b(adult|xxx|18\+|for\s*adults|porn|erotic)\b/i;
+      const chWhere: any = {
+        profileId: params.profileId,
+        name: { [Op.like]: `%${cleanQ}%` },
+      };
+      if (!params.allowAdult) {
+        chWhere.censored = { [Op.ne]: "1" };
+      }
+      const chRows = await Channel.findAll({
+        where: chWhere,
+        limit: params.allowAdult ? limit : limit * 2,
+      });
+      return {
+        items: chRows
+          .map((ch) => {
+            const genreId = String(ch.tv_genre_id || "");
+            const categoryName = genreMap.get(`channel:${genreId}`) || "";
+            const name = String(ch.name || "").trim();
+            if (!params.allowAdult && (ADULT_CHANNEL_RE.test(categoryName) || ADULT_CHANNEL_RE.test(name))) {
+              return null;
+            }
+            return {
+              id: String(ch.id),
+              title: name,
+              year: null,
+              mediaType: "tv" as const,
+              categoryId: genreId,
+              categoryName,
+              quality: extractQualityTag(name, categoryName),
+              poster: null,
+              logo: ch.logo ? String(ch.logo).trim() : null,
+              rating: null,
+              rawData: {
+                id: ch.id,
+                name: ch.name,
+                cmd: ch.cmd,
+                logo: ch.logo,
+                tv_genre_id: ch.tv_genre_id,
+                censored: ch.censored,
+                number: ch.number,
+                profileId: ch.profileId,
+              },
+            };
+          })
+          .filter((c): c is NonNullable<typeof c> => c !== null)
+          .slice(0, limit),
+        processingTimeMs: 0,
+        engine: "sqlite",
+      };
+    }
+
     const where: any = {
       profileId: params.profileId,
       title: { [Op.like]: `%${cleanQ}%` },
     };
     if (!params.allowAdult) where.isAdult = false;
+    if (params.mediaType === "movie" || params.mediaType === "series") {
+      where.mediaType = params.mediaType;
+    }
     const rows = await CatalogItem.findAll({
       where,
       order: [["addedOrder", "DESC"]],
