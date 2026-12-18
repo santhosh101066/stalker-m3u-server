@@ -28,6 +28,7 @@ import { userRoutes } from "./routes/user";
 import { userManagementRoutes } from "./routes/userManagement";
 import { notificationRoutes } from "./routes/notifications";
 import { aiChatRoutes } from "./routes/aiChat";
+import { subtitleRoutes } from "./routes/subtitles";
 import { socketService } from "./services/SocketService";
 import { catalogSyncService } from "./services/CatalogSyncService";
 import { downloadQueueService } from "./services/DownloadQueueService";
@@ -97,6 +98,7 @@ const init = async () => {
   server.route(userManagementRoutes);
   server.route(notificationRoutes);
   server.route(aiChatRoutes);
+  server.route(subtitleRoutes);
 
   // Global Auth Interceptor for Hapi endpoints
   server.ext("onPreHandler", (request, h) => {
@@ -124,6 +126,7 @@ const init = async () => {
       path.startsWith("/api/images/") ||
       path.startsWith("/api/proxy") ||
       path.startsWith("/api/media/") ||
+      path === "/api/v2/subtitles/vtt" ||
       path.startsWith("/api/vod/") ||
       path.startsWith("/api/user/report-error") ||
       path.startsWith("/api/clear-cache") ||
